@@ -1,4 +1,9 @@
+import csv
+import http.client
+import io
 import json
+import urllib.error
+import urllib.request
 from datetime import date
 from types import SimpleNamespace
 
@@ -8,13 +13,13 @@ import pytest
 from google.genai import errors as gemini_errors
 from google.genai import types as gemini_types
 
-from eval.score import answered, attributed, bootstrap, kappa, paired_delta, retrieval, wilson
+from eval.score import MODES, VERSIONED, answered, attributed, bootstrap, kappa, paired_delta, provenance, questions, retrieval, wilson
 from eval.validate import check
 from rag import api
-from rag.answer import ABSTAIN, answer, citations, judge, prompt
+from rag.answer import ABSTAIN, JUDGE_SYSTEM, answer, citations, judge, prompt
 from rag.ingest import ROOT, Section, chunk, manifest, parse
 from rag.models import LLM, FakeEmbedder, LLMError, transient
-from versioning import changelog, evaluate_contradictions, parse_as_of, sentences
+from versioning import AS_OF_TODAY, changelog, evaluate_contradictions, parse_as_of, parse_as_of_with_source, sentences, wilson_ci
 
 
 def row(document_id: str, version: int) -> dict:
@@ -80,8 +85,44 @@ def test_as_of_ignores_impossible_dates_and_numbers_that_are_not_years():
     assert parse_as_of("As of 2025-02-30?") == date(2025, 2, 28)
     assert parse_as_of("What applied on 2026-13-01?") == today
     assert parse_as_of("Who approves a purchase for 1500 dollars?") == today
+    assert parse_as_of("Who approves a purchase for 2000 dollars?") == today
+    assert parse_as_of("Does the budget cover a course for $2000?") == today
+    assert parse_as_of("Who signs off on an order for 2025 USD?") == today
+    assert parse_as_of("Warranty for 1950 robots?") == today
+    assert parse_as_of("Quote for 2000 units?") == today
+    assert parse_as_of("Catering for 2000 people?") == today
+    assert parse_as_of("Traffic spikes by 2000%?") == today
     assert parse_as_of("Is a battery covered for 1200 charge cycles?") == today
     assert parse_as_of("May employees buy their old laptop?") == today
+
+
+def test_as_of_abbreviated_months_slashes_quarters_before_and_source():
+    today = date(2026, 10, 1)
+    assert parse_as_of_with_source("How many vacation days do we get?") == (today, "default")
+    assert parse_as_of_with_source("As of Feb 2026, what was the carryover?") == (date(2026, 2, 28), "question")
+    assert parse_as_of_with_source("As of Sept 2025, what was the stipend?") == (date(2025, 9, 30), "question")
+    assert parse_as_of_with_source("As of Jan. 2026, what was the limit?") == (date(2026, 1, 31), "question")
+    assert parse_as_of_with_source("On Mar 1, 2026, what applied?") == (date(2026, 3, 1), "question")
+    assert parse_as_of_with_source("As of 02/20/2026, what applied?") == (date(2026, 2, 20), "question")
+    assert parse_as_of_with_source("As of 13/01/2026, what applied?") == (today, "default")
+    assert parse_as_of_with_source("In Q1 2025, what was the hotel cap?") == (date(2025, 3, 31), "question")
+    assert parse_as_of_with_source("As of Q4 2025, what was the budget?") == (date(2025, 12, 31), "question")
+    assert parse_as_of_with_source("Before 1 March 2026, what applied?") == (date(2026, 2, 28), "question")
+    assert parse_as_of_with_source("Before March 2026, what applied?") == (date(2026, 2, 28), "question")
+    assert parse_as_of_with_source("Before Q1 2026, what applied?") == (date(2025, 12, 31), "question")
+    assert parse_as_of_with_source("Before 2025, what applied?") == (date(2024, 12, 31), "question")
+    assert parse_as_of_with_source("Before 03/01/2026, what applied?") == (date(2026, 2, 28), "question")
+    assert parse_as_of_with_source("Before 2000 dollars is spent, who approves?") == (today, "default")
+
+
+def test_adversarial_dated_questions_parse_to_their_gold_dates():
+    rows = [json.loads(line) for line in (ROOT / "eval" / "human" / "p1_adversarial.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) >= 15
+    for q in rows:
+        expected = date.fromisoformat(q["as_of"]) if q["as_of"] else AS_OF_TODAY
+        got, source = parse_as_of_with_source(q["question"])
+        assert got == expected, q["id"]
+        assert source == ("question" if q["as_of"] else "default"), q["id"]
 
 
 def test_changelog_reports_added_removed_and_changed_sections():
@@ -188,6 +229,8 @@ def test_contradiction_evaluation_counts_pairs_by_section():
     result = evaluate_contradictions(labels, chunks, {(0, 1): 0.9, (1, 2): 0.8}, [(0, 1, 0.8), (1, 2, 0.7)])
     assert result["candidate_recall"] == 1.0 and result["nli_recall"] == 1.0 and result["end_to_end_recall"] == 1.0
     assert result["precision_on_labelled"] == 0.5 and result["false_positives_on_hard_negatives"] == 1
+    assert set(result["ci95"]) == {"candidate_recall", "nli_recall", "end_to_end_recall", "precision_on_labelled"}
+    assert result["ci95"]["precision_on_labelled"][0] < 0.5 < result["ci95"]["precision_on_labelled"][1]
 
 
 def test_nli_recall_counts_only_pairs_the_candidate_filter_surfaced():
@@ -230,9 +273,14 @@ def test_api_validates_answers_and_maps_model_failures(monkeypatch):
         response = client.post("/ask", json={"question": "As of June 2025, how many days?"})
         assert response.status_code == 200
         body = response.json()
-        assert body["as_of"] == "2025-06-30" and body["citations"][0]["section"] == "Vacation"
+        assert body["as_of"] == "2025-06-30" and body["as_of_source"] == "question" and body["citations"][0]["section"] == "Vacation"
         assert body["sources"][0]["version"] == 3
-        assert client.post("/ask", json={"question": "How many days?", "mode": "current"}).json()["as_of"] is None
+        undated = client.post("/ask", json={"question": "How many days?"}).json()
+        assert undated["as_of"] == date.today().isoformat() and undated["as_of_source"] == "default"
+        overridden = client.post("/ask", json={"question": "How many days?", "as_of": "2024-06-01"}).json()
+        assert overridden["as_of"] == "2024-06-01" and overridden["as_of_source"] == "request"
+        current_resp = client.post("/ask", json={"question": "How many days?", "mode": "current"}).json()
+        assert current_resp["as_of"] is None and current_resp["as_of_source"] is None
         assert searched[-1] == date.today()  # the real clock, not the eval's
         assert client.post("/ask", json={"question": "please fail"}).status_code == 502
         assert client.post("/ask", json={"question": "   "}).status_code == 422
@@ -303,3 +351,231 @@ def test_gemini_rate_limits_are_transient_and_bad_requests_are_not():
     assert not transient(gemini_errors.ClientError(429, daily))
     assert transient(gemini_errors.ServerError(503, {"error": {"message": "overloaded"}}))
     assert not transient(gemini_errors.ClientError(400, {"error": {"message": "unknown model"}}))
+
+
+def test_judge_rubric_and_as_of_date(tmp_path):
+    assert "without committing to the one in effect is incorrect" in JUDGE_SYSTEM
+    client = FakeClient(json.dumps({"correct": True, "reason": "matches"}))
+    judge(LLM(client, tmp_path), "Q?", "25 days.", "25 days.", as_of=date(2025, 6, 30))
+    assert "<as_of_date>\n2025-06-30\n</as_of_date>" in client.calls[0]["messages"][0]["content"]
+
+
+def test_all_versioned_mode_and_labelsheet_across_modes(tmp_path, monkeypatch):
+    import eval.score as scoring
+    assert "all_versioned" in MODES and "all_versioned" in VERSIONED
+    monkeypatch.setattr(scoring, "RESULTS", tmp_path)
+    r1 = tmp_path / "p1_all_k5.csv"
+    r2 = tmp_path / "p1_aware_k5.csv"
+    r1.write_text("id,question,reference_answer,answer,correct\nq1,Q1,A1,Ans1,1\nq2,Q2,A2,Ans2,0\n")
+    r2.write_text("id,question,reference_answer,answer,correct\nq1,Q1,A1,Ans1b,1\nq2,Q2,A2,Ans2b,1\n")
+    out = scoring.labelsheet([r1, r2], n=4, seed=0)
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert len(rows) == 4 and {r["run"] for r in rows} == {"p1_all_k5.csv", "p1_aware_k5.csv"}
+
+
+def test_validator_rejects_dated_answer_changed_with_only_current_sources(tmp_path, monkeypatch):
+    import eval.validate as validate_mod
+    bad = tmp_path / "eval"
+    bad.mkdir()
+    (bad / "human").mkdir()
+    (bad / "contradictions.jsonl").write_text("", encoding="utf-8")
+    (bad / "p1.jsonl").write_text(json.dumps({
+        "id": "bad-001", "question": "As of 1 March 2026?", "reference_answer": "10 days.",
+        "sources": [{"document_id": "employee-handbook", "version": 3}], "type": "single", "history": [],
+        "as_of": "2026-03-01", "answer_changed": True, "group": "g", "split": "test", "origin": "synthetic",
+    }) + "\n", encoding="utf-8")
+    real_root = validate_mod.ROOT
+    monkeypatch.setattr(validate_mod, "manifest", lambda: [
+        {**r, "path": str(real_root / r["path"])} for r in manifest()
+    ])
+    monkeypatch.setattr(validate_mod, "ROOT", tmp_path)
+    errs = validate_mod.check()
+    assert any("answer_changed=true but all sources are current" in e for e in errs)
+
+
+def test_openai_compatible_backend_cache_and_errors(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, payload: dict) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        calls.append({"url": req.full_url, "body": body, "headers": dict(req.header_items())})
+        return FakeResponse({
+            "model": body["model"],
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"correct": True, "reason": "ok"})}}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 7},
+        })
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("GENERATOR_MODEL", "org/gen")
+    monkeypatch.setenv("JUDGE_MODEL", "org/judge")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    schema = {"type": "object", "properties": {"correct": {"type": "boolean"}}, "required": ["correct"]}
+    llm = LLM(cache_dir=tmp_path)
+    first = llm.complete("org/judge", "Grade it.", "Q?", effort="high", max_tokens=256, schema=schema)
+    second = llm.complete("org/judge", "Grade it.", "Q?", effort="high", max_tokens=256, schema=schema)
+    third = llm.complete("org/judge", "Grade it.", "Q?", effort="low", max_tokens=256, schema=schema)
+    assert not first["cached"] and second["cached"] and not third["cached"]  # effort stays in cache key
+    assert len(calls) == 2
+    assert calls[0]["url"] == "http://127.0.0.1:8000/v1/chat/completions"
+    assert "effort" not in calls[0]["body"]
+    assert calls[0]["body"]["messages"] == [{"role": "system", "content": "Grade it."}, {"role": "user", "content": "Q?"}]
+    assert calls[0]["body"]["response_format"] == {
+        "type": "json_schema", "json_schema": {"name": "verdict", "schema": schema, "strict": True}
+    }
+    assert first["input_tokens"] == 42 and first["output_tokens"] == 7
+
+    # Non-stop finish_reason raises LLMError with token usage and is not cached
+    def fake_truncated(req, timeout=None):
+        return FakeResponse({
+            "model": "org/gen",
+            "choices": [{"finish_reason": "length", "message": {"content": "cut"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 256},
+        })
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_truncated)
+    with pytest.raises(LLMError) as exc:
+        llm.complete("org/gen", "Sys", "User", effort="low", max_tokens=256)
+    assert exc.value.input_tokens == 10 and exc.value.output_tokens == 256
+
+    # Transient error classification for urllib
+    assert transient(urllib.error.URLError("connection refused"))
+    assert transient(urllib.error.HTTPError("http://x", 429, "rate", {}, io.BytesIO(b"")))
+    assert transient(urllib.error.HTTPError("http://x", 503, "down", {}, io.BytesIO(b"")))
+    assert not transient(urllib.error.HTTPError("http://x", 400, "bad", {}, io.BytesIO(b"")))
+    assert not transient(urllib.error.HTTPError("http://x", 401, "auth", {}, io.BytesIO(b"")))
+
+    # Provenance meta
+    monkeypatch.setenv("GPU_NAME", "NVIDIA L4")
+    meta = provenance("fake-hashing", k=5, with_llm=True)
+    assert meta["generator_model"] == "org/gen" and meta["judge_model"] == "org/judge"
+    assert meta["backend"] == {"provider": "openai-compatible", "host": "127.0.0.1:8000"}
+    assert meta["embedder"] == "fake-hashing" and meta["k"] == 5 and meta["gpu_name"] == "NVIDIA L4"
+    assert len(meta["corpus_fingerprint"]) == 64
+
+
+def test_as_of_rejects_numeric_continuations_and_keeps_sentence_subjects():
+    today = date(2026, 10, 1)
+    assert parse_as_of_with_source("Who approves a purchase for 2025.50 dollars?") == (today, "default")
+    assert parse_as_of_with_source("Before 2025-99-10, what applied?") == (today, "default")
+    assert parse_as_of_with_source("In 2025 people could carry over 5 days.") == (date(2025, 12, 31), "question")
+    assert parse_as_of_with_source("Before 2025 employees received 20 days.") == (date(2024, 12, 31), "question")
+    assert parse_as_of_with_source("Catering for 2000 people?") == (today, "default")
+
+
+def test_openai_compatible_cache_keys_on_endpoint_and_revision(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        payload = {"model": "org/gen", "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                   "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return FakeResponse(json.dumps(payload).encode("utf-8"))
+
+    monkeypatch.setenv("GENERATOR_MODEL", "org/gen")
+    monkeypatch.setenv("JUDGE_MODEL", "org/judge")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("GEN_REVISION", "rev-a")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    llm = LLM(cache_dir=tmp_path)
+    assert not llm.complete("org/gen", "s", "p", effort="low", max_tokens=16)["cached"]
+    # Normalized equivalent endpoint hits the same cache entry
+    monkeypatch.setenv("OPENAI_BASE_URL", "HTTP://127.0.0.1:8000/v1/")
+    assert llm.complete("org/gen", "s", "p", effort="low", max_tokens=16)["cached"]
+    # Different endpoint misses cache
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8001/v1")
+    assert not llm.complete("org/gen", "s", "p", effort="low", max_tokens=16)["cached"]
+    # Different pinned revision misses cache
+    monkeypatch.setenv("GEN_REVISION", "rev-b")
+    assert not llm.complete("org/gen", "s", "p", effort="low", max_tokens=16)["cached"]
+    assert len(calls) == 3
+
+
+def test_incomplete_read_invalid_envelope_and_empty_verdict_handling(tmp_path, monkeypatch):
+    assert transient(http.client.IncompleteRead(b"partial", 10))
+
+    class RawResponse:
+        def __init__(self, raw: bytes) -> None:
+            self._raw = raw
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setenv("GENERATOR_MODEL", "org/gen")
+    monkeypatch.setenv("JUDGE_MODEL", "org/judge")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    llm = LLM(cache_dir=tmp_path)
+
+    for raw in (b"<html>502 Bad Gateway</html>", b"[]", json.dumps({"choices": []}).encode("utf-8")):
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None, r=raw: RawResponse(r))
+        with pytest.raises(LLMError):
+            llm.complete("org/gen", "s", "p", effort="low", max_tokens=16)
+
+    # Empty {} judge verdict is rejected before caching
+    empty_verdict = json.dumps({
+        "model": "org/judge",
+        "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+    }).encode("utf-8")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: RawResponse(empty_verdict))
+    with pytest.raises(LLMError, match="missing required fields"):
+        judge(llm, "Q?", "25 days.", "25 days.")
+    assert not list(tmp_path.iterdir())
+
+
+def test_p1_adversarial_set_provenance_sidecars_and_shared_wilson(tmp_path, monkeypatch):
+    import eval.score as scoring
+    assert wilson is wilson_ci
+    assert len(questions("p1_adversarial")) == 18
+
+    # Labelsheet sidecar provenance
+    monkeypatch.setattr(scoring, "RESULTS", tmp_path)
+    r1 = tmp_path / "p1_all_k5.csv"
+    r1.write_text("id,question,reference_answer,answer,correct\nq1,Q1,A1,Ans1,1\n")
+    r1.with_suffix(".meta.json").write_text(json.dumps({"embedder": "fake-hashing"}) + "\n")
+    sheet = scoring.labelsheet([r1], n=1, seed=7)
+    sheet_meta = json.loads(sheet.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert sheet_meta["runs"] == ["p1_all_k5.csv"] and sheet_meta["seed"] == 7
+    assert sheet_meta["sources"]["p1_all_k5.csv"]["embedder"] == "fake-hashing"
+
+    # Contradiction JSONL sidecar provenance
+    monkeypatch.setattr(scoring.store, "connect", lambda: object())
+    monkeypatch.setattr(scoring, "ensure_index", lambda conn, embedder, reindex: None)
+    monkeypatch.setattr(scoring.store, "chunks_of_current_versions", lambda conn, as_of: [])
+    scoring.contradictions(threshold=0.7, nli_threshold=0.5, fake=True)
+    for stem in ("contradiction_pairs_t0.7_fake", "flagged_unlabelled_pairs_fake"):
+        sidecar = json.loads((tmp_path / f"{stem}.meta.json").read_text(encoding="utf-8"))
+        assert sidecar["embedder"] == "fake-hashing" and len(sidecar["corpus_fingerprint"]) == 64

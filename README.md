@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 - **Version storage:** each version has an effective date range. Adding a later version closes the previous range and preserves its contents. Versions must be inserted in order. The `index` command is a full rebuild from the corpus manifest and resets the project's tables.
-- **Date selection:** the parser recognises explicit dates, months and years such as `20 February 2026`, `June 2025` and `in 2024`. A month or year means its last day, capped at the current date used by the caller. Without a match, it uses that date. Evaluation freezes this clock at **1 October 2026**; the API uses the actual day.
+- **Date selection:** the parser recognises explicit dates (`20 February 2026`, `02/20/2026`, `2026-02-20`), full and abbreviated months (`June 2025`, `Sept 2025`), quarters (`Q2 2025`), years (`in 2024`), and `before <date>` (day before that date's start). A month, quarter or year means its last day, capped at the current date used by the caller; numbers followed by currency or unit words (such as `for 2000 dollars`) are ignored. Without a match, it defaults to that date. Evaluation freezes this clock at **1 October 2026**; the API uses the actual day.
 - **Retrieval:** `aware` filters by effective dates before searching. This handles cases where a document was uploaded before it took effect. The API also accepts an explicit `as_of` override.
 - **Citations:** retrieved passages carry the document, section, version and effective dates. Citation labels that do not belong to a retrieved passage are removed from the answer and counted. This checks citation membership, not whether a passage supports every claim.
 - **Change logs:** sections are aligned by heading, then compared with `difflib` to show additions, removals and edits.
@@ -42,7 +42,7 @@ export DATABASE_URL="postgresql://postgres:postgres@localhost:5432/version_rag"
 
 Create `version_rag` once. The Compose service binds to local port 5432. If another project already runs pgvector on that port, reuse that server and create this project's separate database there.
 
-Real answer generation and judging use the Anthropic SDK, or the Gemini API for model IDs that start with `gemini` (set `GEMINI_API_KEY` instead; effort becomes Gemini's thinking level). Set an API key and actual model IDs that support the request's effort settings and structured JSON output. Replace the placeholders before running the evaluation:
+Real answer generation and judging use the Anthropic SDK, the Gemini API for model IDs that start with `gemini` (set `GEMINI_API_KEY` instead; effort becomes Gemini's thinking level), or any OpenAI-compatible server (such as vLLM) when `OPENAI_BASE_URL` is set (see [`colab/README.md`](colab/README.md)). Set credentials or `OPENAI_BASE_URL` and actual model IDs that support structured JSON output. Replace the placeholders before running the evaluation:
 
 ```bash
 export ANTHROPIC_API_KEY="your-api-key"
@@ -68,21 +68,22 @@ curl -X POST http://127.0.0.1:8000/ask \
 uv run --locked python versioning.py changelog employee-handbook
 ```
 
-`POST /ask` accepts `question`, `mode` and an optional ISO date in `as_of`. The response includes the answer, citations, source versions and the date applied to retrieval. That date is null for `all` and `current`, which ignore it. Model failures return 502; an unavailable database or incompatible index returns 503.
+`POST /ask` accepts `question`, `mode` and an optional ISO date in `as_of`. The response includes the answer, citations, source versions, the date applied to retrieval (`as_of`), and where it came from (`as_of_source`: `"question"`, `"default"`, or `"request"`). Both are null for `all` and `current`, which ignore the date. Model failures return 502; an unavailable database or incompatible index returns 503.
 
 ## Evaluation
 
-The same questions run through five retrieval modes:
+The same questions run through six retrieval modes:
 
 | Mode | Documents searched | Purpose |
 |---|---|---|
-| `all` | Every version | Measure interference from old versions |
+| `all` | Every version (unversioned prompt) | Measure interference from old versions |
+| `all_versioned` | Every version (versioned prompt & labels, no date filter) | Fair baseline isolating date filtering from versioned prompting |
 | `current` | The latest stored version of each document | Compare against keeping only the latest version |
 | `aware` | Versions in effect on the parsed date | Evaluate date parsing and version filtering together |
 | `labelled` | Versions in effect on the reference date | Isolate retrieval from date-parsing errors |
 | `lexical` | Postgres full-text search over versions in effect on the parsed date | Compare with a lexical baseline |
 
-Compare `aware` with `labelled` to assess the effect of date parsing. Compare `labelled` with `current` to assess date-based version selection without parsing errors.
+Compare `aware` with `all_versioned` to isolate the gain from date filtering under the same versioned prompt. Compare `aware` with `labelled` to assess the effect of date parsing. Compare `labelled` with `current` to assess date-based version selection without parsing errors.
 
 ### Data
 
@@ -99,7 +100,7 @@ The validator checks the manifest, source references and whether numbers in refe
 
 ```bash
 uv run --locked python -m eval.validate
-uv run --locked --group models python -m eval.score qa --set p1 --modes all current aware labelled
+uv run --locked --group models python -m eval.score qa --set p1 --modes all all_versioned current aware labelled
 uv run --locked --group models python -m eval.score qa --set step0 --modes aware lexical
 uv run --locked --group models python -m eval.score contradictions
 ```
@@ -110,17 +111,17 @@ Reports include judged answer correctness, retrieval hit rate, top-1 and all-sou
 
 Proportions include counts and 95% Wilson intervals. Differences between modes use paired bootstrap intervals that resample whole question groups, keeping related paraphrases together. Wilson intervals assume independent questions, so they can understate uncertainty when questions share a fact.
 
-Check the judge by sampling answers without its verdict:
+Check the judge by sampling answers across modes without its verdict (judged numbers are **judge unvalidated** until hand labels are scored):
 
 ```bash
-uv run --locked python -m eval.score labelsheet results/p1_aware_k5.csv
+uv run --locked python -m eval.score labelsheet results/p1_all_k5.csv results/p1_all_versioned_k5.csv results/p1_current_k5.csv results/p1_aware_k5.csv results/p1_labelled_k5.csv
 # Fill human_correct with 1 or 0 in the generated sheet, then:
-uv run --locked python -m eval.score agreement results/labels/p1_aware_k5_sheet.csv
+uv run --locked python -m eval.score agreement results/labels/p1_modes_sheet.csv
 ```
 
-The sample contains up to 50 answers. Agreement and Cohen's kappa compare the completed sheet with the judge's verdicts. Sampling refuses to overwrite a sheet that already has review marks.
+The sample contains up to 50 answers stratified across the given runs. Agreement and Cohen's kappa compare the completed sheet with the judge's verdicts. Sampling refuses to overwrite a sheet that already has review marks.
 
-QA runs write per-mode CSV files and a summary JSON file in `results/`. Contradiction runs write a report and the flagged pairs. Fake runs have `_fake` in their filenames and are excluded from version control.
+QA runs write per-mode CSV files (each with a `*.meta.json` provenance sidecar) and a summary JSON file in `results/`. Contradiction runs write a report (with 95% Wilson intervals), all candidate pairs, and `results/flagged_unlabelled_pairs.jsonl` for hand review. Fake runs have `_fake` in their filenames and are excluded from version control.
 
 ### Results
 

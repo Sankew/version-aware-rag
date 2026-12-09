@@ -9,7 +9,7 @@ from pgvector.psycopg import register_vector
 from .ingest import Chunk
 
 DIM = 384  # bge-small-en-v1.5
-DEFAULT_URL = "postgresql://postgres:postgres@localhost:5432/rag"
+DEFAULT_URL = "postgresql://postgres:postgres@localhost:5432/version_rag"
 
 SCHEMA = f"""
 CREATE EXTENSION IF NOT EXISTS vector;

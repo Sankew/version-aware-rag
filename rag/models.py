@@ -1,10 +1,14 @@
 """Embedder, NLI model and model client, each with a deterministic fake for tests and offline runs."""
 import hashlib
+import http.client
 import json
 import os
 import re
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -83,9 +87,71 @@ class LLMError(RuntimeError):
         self.input_tokens, self.output_tokens = input_tokens, output_tokens
 
 
+def _openai_base_url(model: str) -> str:
+    judge_url = os.environ.get("JUDGE_OPENAI_BASE_URL", "").strip()
+    if judge_url and model == os.environ.get("JUDGE_MODEL", JUDGE):
+        return judge_url
+    return os.environ.get("OPENAI_BASE_URL", "").strip()
+
+
+def _normalize_endpoint(base_url: str) -> str:
+    parts = urllib.parse.urlsplit(base_url.strip())
+    return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+
+def _model_revision(model: str) -> str:
+    gen_model = os.environ.get("GENERATOR_MODEL", GENERATOR)
+    judge_model = os.environ.get("JUDGE_MODEL", JUDGE)
+    if model == judge_model and (model != gen_model or os.environ.get("JUDGE_REVISION", "").strip()):
+        return os.environ.get("JUDGE_REVISION", "").strip()
+    if model == gen_model:
+        return os.environ.get("GEN_REVISION", "").strip()
+    return ""
+
+
+def _validate_schema(parsed: object, schema: dict, model: str, input_tokens: int, output_tokens: int) -> None:
+    if schema.get("type") != "object":
+        return
+    if not isinstance(parsed, dict):
+        raise LLMError(f"{model} schema mismatch: expected object", input_tokens, output_tokens)
+    missing = [k for k in schema.get("required", ()) if k not in parsed]
+    if missing:
+        raise LLMError(f"{model} schema mismatch: missing required fields {missing}", input_tokens, output_tokens)
+    props = schema.get("properties", {})
+    if schema.get("additionalProperties") is False:
+        extra = [k for k in parsed if k not in props]
+        if extra:
+            raise LLMError(f"{model} schema mismatch: unexpected fields {extra}", input_tokens, output_tokens)
+    for k, prop in props.items():
+        if k not in parsed:
+            continue
+        v, kind = parsed[k], prop.get("type")
+        ok = (
+            (kind == "boolean" and isinstance(v, bool))
+            or (kind == "string" and isinstance(v, str))
+            or (kind == "integer" and isinstance(v, int) and not isinstance(v, bool))
+            or (kind == "number" and isinstance(v, (int, float)) and not isinstance(v, bool))
+            or kind not in ("boolean", "string", "integer", "number")
+        )
+        if not ok:
+            raise LLMError(f"{model} schema mismatch: field {k!r} expected {kind}", input_tokens, output_tokens)
+
+
+def backend_info(model: str) -> dict:
+    if base_url := _openai_base_url(model):
+        return {"provider": "openai-compatible", "host": urllib.parse.urlparse(base_url).netloc or base_url}
+    if model.startswith("gemini"):
+        return {"provider": "gemini"}
+    return {"provider": "anthropic"}
+
+
 def transient(error: Exception) -> bool:
     """Worth an error row and a retry on the next run: timeouts, rate limits, overload. A 400, 401 or 404
     means a bad key, model or request, and every call would fail the same way."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 409, 429) or error.code >= 500
+    if isinstance(error, (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, ConnectionError)):
+        return True
     import anthropic
     from google.genai import errors as gemini_errors
     if isinstance(error, anthropic.APIConnectionError):
@@ -100,9 +166,9 @@ def transient(error: Exception) -> bool:
 class LLM:
     """Model calls cached on disk by a hash of the full request, so reruns are free and repeatable.
 
-    Model IDs starting with "gemini" go to the Gemini API (GEMINI_API_KEY), all others to the Anthropic API.
-    Sampling parameters use the configured models' defaults; `effort` is Anthropic's effort setting or
-    Gemini's thinking level. Only complete responses (stop_reason end_turn, finish_reason STOP) are cached;
+    When OPENAI_BASE_URL is set, calls go to that OpenAI-compatible server (e.g. vLLM) via stdlib urllib.
+    Otherwise, model IDs starting with "gemini" go to the Gemini API (GEMINI_API_KEY) and all others to
+    the Anthropic API. Only complete responses (stop_reason end_turn, finish_reason STOP / stop) are cached;
     anything else raises LLMError and is retried next run.
     """
 
@@ -114,31 +180,94 @@ class LLM:
 
     def complete(self, model: str, system: str, prompt: str, effort: str, max_tokens: int,
                  schema: dict | None = None) -> dict:
-        if model.startswith("gemini"):
+        base_url = _openai_base_url(model)
+        if base_url:
+            request = {"provider": "openai-compatible", "model": model, "max_tokens": max_tokens,
+                       "system": system, "prompt": prompt, "effort": effort, "schema": schema}
+            cache_key = {**request, "endpoint": _normalize_endpoint(base_url), "revision": _model_revision(model)}
+        elif model.startswith("gemini"):
             request = {"provider": "gemini", "model": model, "max_tokens": max_tokens, "system": system,
                        "prompt": prompt, "effort": effort, "schema": schema}
+            cache_key = request
         else:
             output_config: dict = {"effort": effort}
             if schema:
                 output_config["format"] = {"type": "json_schema", "schema": schema}
             request = {"model": model, "max_tokens": max_tokens, "system": system,
                        "messages": [{"role": "user", "content": prompt}], "output_config": output_config}
-        path = self.cache_dir / f"{hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()}.json"
+            cache_key = {"provider": "anthropic", **request}
+        path = self.cache_dir / f"{hashlib.sha256(json.dumps(cache_key, sort_keys=True).encode()).hexdigest()}.json"
         if path.exists():
             return {**json.loads(path.read_text()), "cached": True}
         start = time.perf_counter()
-        result = self._gemini(request) if "provider" in request else self._anthropic(request)
+        if base_url:
+            result = self._openai_compatible(base_url, request)
+        elif cache_key["provider"] == "gemini":
+            result = self._gemini(request)
+        else:
+            result = self._anthropic(request)
         if schema:
             try:
-                json.loads(result["text"])
+                parsed = json.loads(result["text"])
             except json.JSONDecodeError as e:
                 raise LLMError(f"{model} returned invalid JSON: {e}", result["input_tokens"], result["output_tokens"]) from e
+            _validate_schema(parsed, schema, model, result["input_tokens"], result["output_tokens"])
         result["latency_s"] = round(time.perf_counter() - start, 3)
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=path.parent, suffix=".tmp", delete=False) as f:
             f.write(json.dumps(result))
         os.replace(f.name, path)  # atomic: an interrupted run never leaves a half-written entry
         return {**result, "cached": False}
+
+    def _openai_compatible(self, base_url: str, request: dict) -> dict:
+        body: dict = {
+            "model": request["model"],
+            "max_tokens": request["max_tokens"],
+            "messages": [
+                {"role": "system", "content": request["system"]},
+                {"role": "user", "content": request["prompt"]},
+            ],
+        }
+        if request["schema"]:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "verdict", "schema": request["schema"], "strict": True},
+            }
+        headers = {"Content-Type": "application/json"}
+        if api_key := os.environ.get("OPENAI_API_KEY", "").strip():
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise LLMError(f"{request['model']} returned non-JSON response: {e}") from e
+        if not isinstance(data, dict):
+            raise LLMError(f"{request['model']} returned non-object response: {type(data).__name__}")
+        usage_obj = data.get("usage")
+        usage_obj = usage_obj if isinstance(usage_obj, dict) else {}
+        try:
+            usage = (int(usage_obj.get("prompt_tokens") or 0), int(usage_obj.get("completion_tokens") or 0))
+        except (TypeError, ValueError) as e:
+            raise LLMError(f"{request['model']} returned invalid usage: {e}") from e
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        if choice is None:
+            raise LLMError(f"{request['model']} returned invalid choices envelope", *usage)
+        finish = choice.get("finish_reason")
+        if finish != "stop":
+            raise LLMError(f"{request['model']} stopped with {finish}", *usage)
+        message = choice.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise LLMError(f"{request['model']} returned invalid message content", *usage)
+        return {"text": message["content"], "model": data.get("model") or request["model"],
+                "input_tokens": usage[0], "output_tokens": usage[1]}
 
     def _anthropic(self, request: dict) -> dict:
         if self.client is None:

@@ -1,23 +1,27 @@
 """Score retrieval modes on a question set, the judge against hand labels, and the contradiction detector.
 
-    uv run --group models python -m eval.score qa --set p1 --modes all current aware labelled
+    uv run --group models python -m eval.score qa --set p1 --modes all all_versioned current aware labelled
     uv run --group models python -m eval.score qa --set step0 --modes aware lexical
     uv run --group models python -m eval.score contradictions
-    uv run python -m eval.score labelsheet results/p1_aware_k5.csv       # sample answers to label by hand
+    uv run python -m eval.score labelsheet results/p1_all_k5.csv results/p1_aware_k5.csv  # sample across modes
     uv run python -m eval.score agreement results/labels/*.csv           # judge vs hand labels, Cohen's kappa
-    uv run python -m eval.score qa --set p1 --modes all current aware --retrieval-only --fake   # no models, no API key
+    uv run python -m eval.score qa --set p1 --modes all all_versioned current aware --retrieval-only --fake
 
-Modes: all, current, aware and lexical as in the pipeline, plus `labelled`: aware retrieval on the
-question's labelled as-of date instead of the parsed one, which separates date-extraction errors
-from filtering errors.
+Modes: all, current, aware and lexical as in the pipeline, plus `all_versioned` (all versions retrieved,
+versioned prompt and labels, no date filter — the fair baseline) and `labelled` (aware retrieval on the
+question's labelled as-of date instead of the parsed one, which separates date-extraction errors from
+filtering errors).
 """
 import argparse
 import csv
+import hashlib
+import http.client
 import json
-import math
 import os
 import random
 import re
+import subprocess
+import urllib.error
 from datetime import date
 from itertools import combinations
 from pathlib import Path
@@ -28,14 +32,44 @@ from rag import store
 from rag.answer import answer, judge
 from rag.ingest import ROOT
 from rag.pipeline import ensure_index, retrieve
-from versioning import AS_OF_TODAY, parse_as_of
+from versioning import AS_OF_TODAY, parse_as_of, wilson_ci
 
 PRICE_IN = float(os.environ.get("GENERATOR_INPUT_USD_PER_MILLION", "0.10"))
 PRICE_OUT = float(os.environ.get("GENERATOR_OUTPUT_USD_PER_MILLION", "0.50"))
 RESULTS = ROOT / "results"
-MODES = ("all", "current", "aware", "lexical", "labelled")
-VERSIONED = ("aware", "lexical", "labelled")  # modes whose excerpts carry version and dates
+MODES = ("all", "all_versioned", "current", "aware", "lexical", "labelled")
+VERSIONED = ("all_versioned", "aware", "lexical", "labelled")  # modes whose excerpts carry version and dates
 BINARY = ("correct", "hit", "all_sources", "top1_is_gold", "attributed")
+
+
+def _git_commit() -> str | None:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return None
+
+
+def provenance(embedder_name: str, k: int | None = None, with_llm: bool = False) -> dict:
+    """Provenance metadata recorded in every results JSON and CSV sidecar."""
+    from rag.models import GENERATOR, JUDGE, backend_info
+    meta: dict = {
+        "embedder": embedder_name,
+        "corpus_fingerprint": hashlib.sha256((ROOT / "corpus" / "manifest.jsonl").read_bytes()).hexdigest(),
+        "git_commit": _git_commit(),
+    }
+    if k is not None:
+        meta["k"] = k
+    if with_llm:
+        gen = os.environ.get("GENERATOR_MODEL", GENERATOR)
+        jdg = os.environ.get("JUDGE_MODEL", JUDGE)
+        gen_backend, jdg_backend = backend_info(gen), backend_info(jdg)
+        backend = gen_backend if gen_backend == jdg_backend else {**gen_backend, "judge": jdg_backend}
+        meta |= {"generator_model": gen, "judge_model": jdg, "backend": backend}
+    else:
+        meta |= {"generator_model": None, "judge_model": None, "backend": None}
+    if gpu := os.environ.get("GPU_NAME", "").strip():
+        meta["gpu_name"] = gpu
+    return meta
 
 
 def questions(question_set: str) -> list[dict]:
@@ -76,7 +110,7 @@ def attributed(text: str, sources: list[dict]) -> float | None:
 
 
 def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval_only: bool, fake: bool,
-       reindex: bool = False) -> dict:
+       reindex: bool = False, limit: int | None = None, out_dir: Path | None = None) -> dict:
     import anthropic
     from google.genai import errors as gemini_errors
 
@@ -86,11 +120,16 @@ def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval
     ensure_index(conn, embedder, reindex)
     llm = None if retrieval_only else LLM()
     qs = [q for q in questions(question_set) if split is None or q["split"] == split]
-    RESULTS.mkdir(exist_ok=True)
+    if limit is not None:
+        qs = qs[:limit]
+    out = out_dir or RESULTS
+    out.mkdir(parents=True, exist_ok=True)
+    meta = provenance(embedder.name, k=k, with_llm=not retrieval_only)
     suffix = f"_k{k}" + (f"_{split}" if split else "") + ("_retrieval" if retrieval_only else "") + ("_fake" if fake else "")
     runs = {}
     for mode in modes:
         rows = []
+        retrieve_mode = "aware" if mode == "labelled" else "all" if mode == "all_versioned" else mode
         for q in qs:
             gold, parsed = gold_date(q), parse_as_of(q["question"])
             used = gold if mode == "labelled" else parsed
@@ -98,26 +137,30 @@ def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval
                    "as_of_question": bool(q["as_of"]), "answer_changed": q["answer_changed"],
                    "as_of_gold": gold.isoformat(), "as_of_parsed": parsed.isoformat(), "as_of_used": used.isoformat(),
                    "question": q["question"], "reference_answer": q["reference_answer"]}
-            chunks = retrieve(conn, embedder, q["question"], "aware" if mode == "labelled" else mode, used, k)
+            chunks = retrieve(conn, embedder, q["question"], retrieve_mode, used, k)
             if not retrieval_only:
                 try:
-                    row |= answered(llm, q, chunks, used if mode in VERSIONED else None)
-                except (LLMError, anthropic.APIError, gemini_errors.APIError) as e:
+                    row |= answered(llm, q, chunks, used if mode in VERSIONED else None, judge_as_of=gold)
+                except (LLMError, anthropic.APIError, gemini_errors.APIError,
+                        urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as e:
                     if not (isinstance(e, LLMError) or transient(e)):
                         raise  # a bad key or model would fail every call the same way
                     row["error"] = f"{type(e).__name__}: {e}"  # left out of the metrics, retried next run
             row |= retrieval(chunks, q["sources"], gold)
             row["retrieved"] = ";".join(f"{c['document_id']}@v{c['version']}" for c in chunks)
             rows.append(row)
-        write_csv(RESULTS / f"{question_set}_{mode}{suffix}.csv", rows)
+        csv_path = out / f"{question_set}_{mode}{suffix}.csv"
+        write_csv(csv_path, rows)
+        csv_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
         runs[mode] = rows
     summary = {
+        "meta": meta,
         "questions": len(qs),
         "as_of_extraction": extraction(qs),
         "modes": {mode: slices(rows) for mode, rows in runs.items()},
         "deltas": deltas(runs, "hit" if retrieval_only else "correct"),
     }
-    (RESULTS / f"{question_set}_summary{suffix}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / f"{question_set}_summary{suffix}.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return summary
 
@@ -126,7 +169,7 @@ def usd(input_tokens: int, output_tokens: int) -> float:
     return (input_tokens * PRICE_IN + output_tokens * PRICE_OUT) / 1e6
 
 
-def answered(llm, q: dict, chunks: list[dict], as_of: date | None) -> dict:
+def answered(llm, q: dict, chunks: list[dict], as_of: date | None, judge_as_of: date | None = None) -> dict:
     """Answer and judge one question. A refused or truncated answer is a wrong answer, not a skipped one;
     only a failed judge call leaves the question out."""
     from rag.models import LLMError
@@ -134,7 +177,8 @@ def answered(llm, q: dict, chunks: list[dict], as_of: date | None) -> dict:
         result = answer(llm, q["question"], chunks, as_of)
     except LLMError as e:
         return {"correct": 0.0, "answer": "", "answer_error": str(e), "generation_usd": usd(e.input_tokens, e.output_tokens)}
-    verdict = judge(llm, q["question"], q["reference_answer"], result["text"])
+    verdict = judge(llm, q["question"], q["reference_answer"], result["text"],
+                    as_of=judge_as_of if judge_as_of is not None else as_of)
     return {"correct": float(verdict["correct"]), "judge_reason": verdict["reason"],
             "attributed": attributed(result["text"], q["sources"]) if as_of is not None else None,
             "unsupported_citations": len(result["unsupported_citations"]),
@@ -158,11 +202,7 @@ def extraction(qs: list[dict]) -> dict:
     return out
 
 
-def wilson(k: int, n: int, z: float = 1.96) -> list[float]:
-    """95% Wilson interval for k successes in n. Unlike a bootstrap, it doesn't collapse to [1, 1] at 3/3."""
-    p, d = k / n, 1 + z * z / n
-    centre, half = (p + z * z / (2 * n)) / d, z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
-    return [round(centre - half, 3), round(centre + half, 3)]
+wilson = wilson_ci
 
 
 def proportion(k: int, n: int) -> dict:
@@ -244,21 +284,52 @@ def deltas(runs: dict[str, list[dict]], metric: str) -> dict:
     return {"metric": metric, "pairs": out}
 
 
-def labelsheet(run: Path, n: int, seed: int) -> Path:
-    """A random sample of answers from one run in results/, without the judge's verdict, to label by hand."""
-    rows = [r for r in csv.DictReader(run.open(encoding="utf-8")) if r.get("answer") and not r.get("error")]
-    if not rows:
-        raise SystemExit(f"{run} has no judged answers (was it a --retrieval-only run?)")
-    sample = random.Random(seed).sample(rows, min(n, len(rows)))
-    out = RESULTS / "labels" / f"{run.stem}_sheet.csv"
+def labelsheet(runs: list[Path] | Path, n: int, seed: int) -> Path:
+    """A stratified random sample of answers across one or more runs in results/, without the judge's verdict."""
+    run_list = [runs] if isinstance(runs, Path) else list(runs)
+    rng = random.Random(seed)
+    pools: list[tuple[str, list[dict]]] = []
+    for run in run_list:
+        rows = [r for r in csv.DictReader(run.open(encoding="utf-8")) if r.get("answer") and not r.get("error")]
+        if rows:
+            rng.shuffle(rows)
+            pools.append((run.name, rows))
+    if not pools:
+        raise SystemExit(f"{', '.join(str(r) for r in run_list)} has no judged answers (was it a --retrieval-only run?)")
+    sample: list[tuple[str, dict]] = []
+    quotas = [n // len(pools) + (i < n % len(pools)) for i in range(len(pools))]
+    leftovers: list[tuple[str, dict]] = []
+    for (run_name, rows), quota in zip(pools, quotas):
+        sample.extend((run_name, r) for r in rows[:quota])
+        leftovers.extend((run_name, r) for r in rows[quota:])
+    if len(sample) < n and leftovers:
+        rng.shuffle(leftovers)
+        sample.extend(leftovers[:n - len(sample)])
+    rng.shuffle(sample)
+    stem = run_list[0].stem if len(run_list) == 1 else f"{run_list[0].stem.split('_')[0]}_modes"
+    out = RESULTS / "labels" / f"{stem}_sheet.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and any(r.get("human_correct", "").strip() for r in csv.DictReader(out.open(encoding="utf-8"))):
         raise SystemExit(f"{out} already has hand marks; move it aside before sampling again")
     with out.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["run", "id", "question", "reference_answer", "answer", "human_correct"])
-        for r in sample:
-            writer.writerow([run.name, r["id"], r["question"], r["reference_answer"], r["answer"], ""])
+        for run_name, r in sample:
+            writer.writerow([run_name, r["id"], r["question"], r["reference_answer"], r["answer"], ""])
+    source_metas = {
+        r.name: json.loads(r.with_suffix(".meta.json").read_text(encoding="utf-8"))
+        for r in run_list if r.with_suffix(".meta.json").exists()
+    }
+    sheet_meta = {
+        "runs": [r.name for r in run_list],
+        "n": len(sample),
+        "requested_n": n,
+        "seed": seed,
+        "corpus_fingerprint": hashlib.sha256((ROOT / "corpus" / "manifest.jsonl").read_bytes()).hexdigest(),
+        "git_commit": _git_commit(),
+        "sources": source_metas,
+    }
+    out.with_suffix(".meta.json").write_text(json.dumps(sheet_meta, indent=2) + "\n")
     print(f"wrote {out}: fill human_correct with 1 or 0, then run `python -m eval.score agreement {out}`")
     return out
 
@@ -297,32 +368,44 @@ def agreement(sheets: list[Path]) -> dict:
 
 def contradictions(threshold: float, nli_threshold: float, fake: bool, reindex: bool = False) -> dict:
     from rag.models import NLI, Embedder, FakeEmbedder, FakeNLI
-    from versioning import candidates, contradiction_score, evaluate_contradictions
+    from versioning import candidates, contradiction_score, evaluate_contradictions, key
     embedder, nli = (FakeEmbedder(), FakeNLI()) if fake else (Embedder(), NLI())
     conn = store.connect()
     ensure_index(conn, embedder, reindex)
     chunks = store.chunks_of_current_versions(conn, AS_OF_TODAY)
     labels = [json.loads(line) for line in (ROOT / "eval" / "contradictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    labelled_keys = {frozenset({key(p["a"]), key(p["b"])}) for p in labels}
     sweep = {}
     for t in (0.5, 0.6, 0.7, 0.8, 0.9):
         surfaced = candidates(chunks, t)
         sweep[t] = {"candidate_pairs": len(surfaced),
                     "candidate_recall": evaluate_contradictions(labels, chunks, {}, surfaced)["candidate_recall"]}
     pairs = candidates(chunks, threshold)
-    flagged, evidence = {}, []
+    flagged, evidence, unlabelled = {}, [], []
     for i, j, sim in pairs:
         p, (a, b) = contradiction_score(chunks[i], chunks[j], embedder, nli)
         flagged[(i, j)] = p
-        evidence.append({"a": f"{chunks[i]['document_id']}@v{chunks[i]['version']}:{chunks[i]['section']}",
-                         "b": f"{chunks[j]['document_id']}@v{chunks[j]['version']}:{chunks[j]['section']}",
-                         "cosine": round(sim, 3), "contradiction": round(p, 3), "sentence_a": a, "sentence_b": b})
-    result = {"candidate_threshold": threshold, "nli_threshold": nli_threshold, "candidate_pairs": len(pairs),
-              "sweep": sweep, **evaluate_contradictions(labels, chunks, flagged, pairs, nli_threshold)}
+        entry = {"a": f"{chunks[i]['document_id']}@v{chunks[i]['version']}:{chunks[i]['section']}",
+                 "b": f"{chunks[j]['document_id']}@v{chunks[j]['version']}:{chunks[j]['section']}",
+                 "cosine": round(sim, 3), "contradiction": round(p, 3), "sentence_a": a, "sentence_b": b}
+        evidence.append(entry)
+        if p >= nli_threshold and frozenset({key(chunks[i]), key(chunks[j])}) not in labelled_keys:
+            unlabelled.append(entry)
+    meta = provenance(embedder.name)
+    result = {"meta": meta, "candidate_threshold": threshold, "nli_threshold": nli_threshold,
+              "candidate_pairs": len(pairs), "sweep": sweep,
+              **evaluate_contradictions(labels, chunks, flagged, pairs, nli_threshold)}
     RESULTS.mkdir(exist_ok=True)
     suffix = f"_t{threshold}" + ("_fake" if fake else "")
     (RESULTS / f"contradictions{suffix}.json").write_text(json.dumps(result, indent=2) + "\n")
-    (RESULTS / f"contradiction_pairs{suffix}.jsonl").write_text(
+    pairs_path = RESULTS / f"contradiction_pairs{suffix}.jsonl"
+    pairs_path.write_text(
         "".join(json.dumps(e) + "\n" for e in sorted(evidence, key=lambda e: -e["contradiction"])))
+    pairs_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    unlabelled_path = RESULTS / ("flagged_unlabelled_pairs_fake.jsonl" if fake else "flagged_unlabelled_pairs.jsonl")
+    unlabelled_path.write_text(
+        "".join(json.dumps(e) + "\n" for e in sorted(unlabelled, key=lambda e: -e["contradiction"])))
+    unlabelled_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     return result
 
@@ -331,10 +414,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     q = sub.add_parser("qa")
-    q.add_argument("--set", choices=["step0", "p1"], required=True)
+    q.add_argument("--set", choices=["step0", "p1", "p1_adversarial"], required=True)
     q.add_argument("--modes", nargs="+", choices=MODES, default=["all", "current", "aware"])
     q.add_argument("--split", choices=["train", "test"])
     q.add_argument("--k", type=int, default=5)
+    q.add_argument("--limit", type=int, help="evaluate only the first N questions (for smoke tests)")
+    q.add_argument("--out-dir", type=Path, help="output directory (defaults to results/)")
     q.add_argument("--retrieval-only", action="store_true", help="skip generation and judging (no API key needed)")
     q.add_argument("--fake", action="store_true", help="hashing embedder instead of bge-small (no model download)")
     c = sub.add_parser("contradictions")
@@ -345,7 +430,7 @@ def main() -> None:
         sub_parser.add_argument("--reindex", action="store_true",
                                 help="replace an index built with a different embedder (e.g. the API's)")
     s = sub.add_parser("labelsheet")
-    s.add_argument("run", type=Path, help="a results/<set>_<mode>_k<k>.csv file from a judged run")
+    s.add_argument("runs", type=Path, nargs="+", help="one or more results/<set>_<mode>_k<k>.csv files from judged runs")
     s.add_argument("--n", type=int, default=50)
     s.add_argument("--seed", type=int, default=0)
     a = sub.add_parser("agreement")
@@ -354,11 +439,11 @@ def main() -> None:
     if args.command == "qa":
         if args.fake and not args.retrieval_only:
             raise SystemExit("--fake only supports --retrieval-only: a fake model can't produce answers worth judging")
-        qa(args.set, args.modes, args.split, args.k, args.retrieval_only, args.fake, args.reindex)
+        qa(args.set, args.modes, args.split, args.k, args.retrieval_only, args.fake, args.reindex, args.limit, args.out_dir)
     elif args.command == "contradictions":
         contradictions(args.threshold, args.nli_threshold, args.fake, args.reindex)
     elif args.command == "labelsheet":
-        labelsheet(args.run, args.n, args.seed)
+        labelsheet(args.runs, args.n, args.seed)
     else:
         agreement(args.sheets)
 

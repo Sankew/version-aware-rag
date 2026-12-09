@@ -41,6 +41,7 @@ def check() -> list[str]:
              for r in rows}
     sections = {(r["document_id"], r["version"]): {s.heading or r["title"] for s in parse(ROOT / r["path"], r["title"])}
                 for r in rows}
+    statuses = {(r["document_id"], r["version"]): r["status"] for r in rows}
 
     files = sorted((ROOT / "eval").glob("*.jsonl")) + sorted((ROOT / "eval" / "human").glob("*.jsonl"))
     seen: set[str] = set()
@@ -70,6 +71,8 @@ def check() -> list[str]:
                 continue
             if not sources:
                 errors.append(f"{where}: answerable question has no sources")
+            if q.get("as_of") and q.get("answer_changed") is True and sources and all(statuses.get(s) == "current" for s in sources):
+                errors.append(f"{where}: dated question has answer_changed=true but all sources are current")
             source_numbers = set().union(*(numbers(texts[s]) for s in sources if s in texts))
             if missing := numbers(q["reference_answer"]) - source_numbers:
                 errors.append(f"{where}: reference numbers {sorted(missing)} not in its sources")

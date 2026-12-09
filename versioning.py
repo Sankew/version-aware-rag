@@ -4,21 +4,36 @@
 """
 import calendar
 import difflib
+import math
 import re
 import sys
-from datetime import date
+from datetime import date, timedelta
 from itertools import combinations
+from typing import Literal
 
 import numpy as np
 
 from rag.ingest import ROOT, manifest, parse
 
 AS_OF_TODAY = date(2026, 10, 1)  # frozen eval clock
-MONTHS = {name.lower(): i for i, name in enumerate(calendar.month_name) if name}
-MONTH = "(" + "|".join(MONTHS) + ")"
+MONTHS = {
+    **{name.lower(): i for i, name in enumerate(calendar.month_name) if name},
+    **{name.lower(): i for i, name in enumerate(calendar.month_abbr) if name},
+    "sept": 9,
+}
+MONTH = "(" + "|".join(sorted(MONTHS, key=len, reverse=True)) + r")\.?"
 
 
-YEAR = r"((?:19|20)\d\d)"  # other 4-digit numbers ("1000 robots") are not years
+YEAR = r"(?<!\$)((?:19|20)\d\d)"  # other 4-digit numbers ("1000 robots") or dollar amounts ("$2000") are not years
+UNITS = (
+    r"(?:%|percent|dollars?|usd|eur|euros?|gbp|pounds?|cad|aud|cents?|"
+    r"robots?|units?|items?|seats?|licenses?|"
+    r"days?|weeks?|months?|hours?|minutes?|seconds?|cycles?|requests?|"
+    r"kg|kilograms?|lbs?|km|miles?|meters?|metres?|mb|gb|tb)"
+)
+# Nouns that are quantity units after "for" ("for 2000 people") but sentence subjects after "in/before/..." ("In 2025 people...")
+FOR_UNITS = r"(?:people|employees?|staff|users?)"
+BEFORE = re.compile(r"\bbefore\s+$")
 
 
 def day(year: str, month: int | str, d: str) -> date:
@@ -31,30 +46,58 @@ def month_end(year: str, month: int) -> date:
     return date(int(year), month, calendar.monthrange(int(year), month)[1])
 
 
+def _point(d: date) -> tuple[date, date]:
+    return d, d
+
+
+def _month_range(year: str, month: int) -> tuple[date, date]:
+    return date(int(year), month, 1), month_end(year, month)
+
+
+def _quarter_range(year: str, quarter: int) -> tuple[date, date]:
+    return date(int(year), (quarter - 1) * 3 + 1, 1), month_end(year, quarter * 3)
+
+
+def _year_range(year: str) -> tuple[date, date]:
+    y = int(year)
+    return date(y, 1, 1), date(y, 12, 31)
+
+
 DATE_PATTERNS = [
-    (re.compile(rf"\b{YEAR}-(\d{{2}})-(\d{{2}})\b"), lambda m: day(m[1], m[2], m[3])),
-    (re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)? {MONTH},? {YEAR}\b"), lambda m: day(m[3], MONTHS[m[2]], m[1])),
-    (re.compile(rf"\b{MONTH} (\d{{1,2}})(?:st|nd|rd|th)?,? {YEAR}\b"), lambda m: day(m[3], MONTHS[m[1]], m[2])),
-    (re.compile(rf"\b{MONTH},? {YEAR}\b"), lambda m: month_end(m[2], MONTHS[m[1]])),
-    (re.compile(rf"\b(?:in|during|as of|by|for) {YEAR}\b"), lambda m: date(int(m[1]), 12, 31)),
+    (re.compile(rf"\b{YEAR}-(\d{{2}})-(\d{{2}})\b"), lambda m: _point(day(m[1], m[2], m[3]))),
+    (re.compile(rf"\b(\d{{1,2}})/(\d{{1,2}})/{YEAR}\b"), lambda m: _point(day(m[3], m[1], m[2]))),
+    (re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)? {MONTH},? {YEAR}\b"), lambda m: _point(day(m[3], MONTHS[m[2]], m[1]))),
+    (re.compile(rf"\b{MONTH} (\d{{1,2}})(?:st|nd|rd|th)?,? {YEAR}\b"), lambda m: _point(day(m[3], MONTHS[m[1]], m[2]))),
+    (re.compile(rf"\b{MONTH},? {YEAR}\b"), lambda m: _month_range(m[2], MONTHS[m[1]])),
+    (re.compile(rf"\bq([1-4])\s+{YEAR}\b"), lambda m: _quarter_range(m[2], int(m[1]))),
+    (re.compile(rf"\b(in|during|as of|by|before) {YEAR}\b(?![.,/-]\d)(?!\s*(?:%|{UNITS}\b))"), lambda m: _year_range(m[2])),
+    (re.compile(rf"\b(for) {YEAR}\b(?![.,/-]\d)(?!\s*(?:%|{UNITS}\b|{FOR_UNITS}\b))"), lambda m: _year_range(m[2])),
 ]
 
 
-def parse_as_of(question: str, today: date = AS_OF_TODAY) -> date:
-    """The date a question asks about: '20 February 2026', 'June 2025', 'in 2024', or today.
+def parse_as_of_with_source(question: str, today: date = AS_OF_TODAY) -> tuple[date, Literal["question", "default"]]:
+    """The date a question asks about and whether it came from the question or defaulted to today.
 
-    A month or a year means its last day ("in 2024" asks about what was true by the end of 2024),
-    capped at today. A day past the end of its month is read as the month's last day; a match that still
-    isn't a date (month 13, day 0) is skipped.
+    A month, quarter or year means its last day ("in 2024" -> 2024-12-31, "Q2 2025" -> 2025-06-30),
+    capped at today. "before <date>" resolves to the day before that date's start. A day past the end
+    of its month is read as the month's last day; a match that still isn't a date is skipped.
     """
     q = question.lower()
     for pattern, build in DATE_PATTERNS:
         for m in pattern.finditer(q):
             try:
-                return min(build(m), today)
+                start, end = build(m)
             except ValueError:
                 continue
-    return today
+            is_before = bool(BEFORE.search(q[:m.start()])) or (m.lastindex and m[1] == "before")
+            resolved = start - timedelta(days=1) if is_before else end
+            return min(resolved, today), "question"
+    return today, "default"
+
+
+def parse_as_of(question: str, today: date = AS_OF_TODAY) -> date:
+    """The date a question asks about: '20 February 2026', 'June 2025', 'Q1 2025', 'in 2024', or today."""
+    return parse_as_of_with_source(question, today)[0]
 
 
 def changelog(document_id: str) -> str:
@@ -151,13 +194,20 @@ def evaluate_contradictions(labels: list[dict], chunks: list[dict], flagged: dic
         row["labelled"] += 1
         row["surfaced"] += k in surfaced
         row["flagged"] += k in predicted
+    nli_tp = sum(k in predicted for k in seen)
     return {
         "labelled_contradictions": len(positives),
         "labelled_consistent": len(negatives),
         "candidate_recall": ratio(len(seen), len(positives)),
-        "nli_recall": ratio(sum(k in predicted for k in seen), len(seen)),
+        "nli_recall": ratio(nli_tp, len(seen)),
         "end_to_end_recall": ratio(tp, len(positives)),
         "precision_on_labelled": ratio(tp, tp + fp),
+        "ci95": {
+            "candidate_recall": wilson_ci(len(seen), len(positives)),
+            "nli_recall": wilson_ci(nli_tp, len(seen)),
+            "end_to_end_recall": wilson_ci(tp, len(positives)),
+            "precision_on_labelled": wilson_ci(tp, tp + fp),
+        },
         "false_positives_on_hard_negatives": fp,
         "flagged_unlabelled_pairs": len(predicted - set(positives) - set(negatives)),
         "by_kind": dict(sorted(by_kind.items())),
@@ -166,6 +216,14 @@ def evaluate_contradictions(labels: list[dict], chunks: list[dict], flagged: dic
 
 def ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
+
+
+def wilson_ci(k: int, n: int, z: float = 1.96) -> list[float] | None:
+    if not n:
+        return None
+    p, d = k / n, 1 + z * z / n
+    centre, half = (p + z * z / (2 * n)) / d, z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return [round(centre - half, 3), round(centre + half, 3)]
 
 
 if __name__ == "__main__":

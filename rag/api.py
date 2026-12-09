@@ -1,6 +1,7 @@
 """POST /ask. Run: uv run --group models uvicorn rag.api:app"""
 import logging
 import os
+import urllib.error
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Literal
@@ -14,7 +15,7 @@ from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool, PoolTimeout
 from pydantic import BaseModel, Field, field_validator
 
-from versioning import parse_as_of
+from versioning import parse_as_of_with_source
 
 from . import store
 from .answer import answer
@@ -55,6 +56,7 @@ class Answer(BaseModel):
     answer: str
     citations: list[Citation]
     as_of: date | None  # the date retrieval filtered on; null for modes all and current, which ignore it
+    as_of_source: Literal["question", "default", "request"] | None  # where as_of came from; null when as_of is null
     sources: list[Source]
 
 
@@ -94,6 +96,9 @@ def search(svc: Services, question: str, mode: str, as_of: date) -> list[dict]:
 @app.exception_handler(LLMError)
 @app.exception_handler(anthropic.APIError)
 @app.exception_handler(gemini_errors.APIError)
+@app.exception_handler(urllib.error.URLError)
+@app.exception_handler(TimeoutError)
+@app.exception_handler(ConnectionError)
 async def model_failed(request: Request, exc: Exception) -> JSONResponse:
     log.error("model call failed: %s", exc, exc_info=exc)
     return JSONResponse({"detail": "the language model failed to answer"}, status_code=502)
@@ -108,7 +113,10 @@ async def database_down(request: Request, exc: Exception) -> JSONResponse:
 
 @app.post("/ask")
 def post_ask(body: Question, svc: Services = Depends(services)) -> Answer:
-    as_of = body.as_of or parse_as_of(body.question, today=date.today())
+    if body.as_of is not None:
+        as_of, source = body.as_of, "request"
+    else:
+        as_of, source = parse_as_of_with_source(body.question, today=date.today())
     applied = as_of if body.mode in ("aware", "lexical") else None
     chunks = search(svc, body.question, body.mode, as_of)
     result = answer(svc.llm, body.question, chunks, applied)
@@ -116,5 +124,6 @@ def post_ask(body: Question, svc: Services = Depends(services)) -> Answer:
         answer=result["text"],
         citations=[Citation(document_id=d, section=s) for d, s in result["citations"]],
         as_of=applied,
+        as_of_source=source if applied is not None else None,
         sources=[Source(**{k: c[k] for k in Source.model_fields}) for c in chunks],
     )
