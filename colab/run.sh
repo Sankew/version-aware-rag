@@ -108,11 +108,13 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 uv sync --locked --group models --group dev
 
-# 4. Install vLLM if missing and start OpenAI-compatible server(s).
-# Default pins a vLLM release with CUDA 12.4 PyPI wheels to match Colab's CUDA 12 driver.
-VLLM_SPEC="${VLLM_SPEC:-vllm==0.8.5.post1}"
-if ! command -v vllm >/dev/null 2>&1; then
-  pip install -q "$VLLM_SPEC"
+# 4. Install vLLM into its own Python 3.12 venv (avoid fighting Colab's preinstalled torch) and start server(s).
+VLLM_VENV="${VLLM_VENV:-/content/vllm-venv}"
+VLLM_BIN="${VLLM_VENV}/bin/vllm"
+VLLM_SPEC="${VLLM_SPEC:-vllm==0.35.0}"
+if [[ ! -x "$VLLM_BIN" ]]; then
+  uv venv "$VLLM_VENV" --python 3.12 --allow-existing
+  VIRTUAL_ENV="$VLLM_VENV" uv pip install "$VLLM_SPEC"
 fi
 
 PIDS=()
@@ -157,12 +159,15 @@ JUDGE_PORT="${JUDGE_PORT:-8001}"
 
 if [[ "$GENERATOR_MODEL" == "$JUDGE_MODEL" ]]; then
   GEN_GPU_UTIL="${GEN_GPU_UTIL:-0.85}"
+  GEN_MAX_MODEL_LEN="${GEN_MAX_MODEL_LEN:-32768}"
 else
-  GEN_GPU_UTIL="${GEN_GPU_UTIL:-0.42}"
-  JUDGE_GPU_UTIL="${JUDGE_GPU_UTIL:-0.48}"
+  GEN_GPU_UTIL="${GEN_GPU_UTIL:-0.25}"
+  JUDGE_GPU_UTIL="${JUDGE_GPU_UTIL:-0.50}"
+  GEN_MAX_MODEL_LEN="${GEN_MAX_MODEL_LEN:-16384}"
+  JUDGE_MAX_MODEL_LEN="${JUDGE_MAX_MODEL_LEN:-32768}"
 fi
 
-GEN_ARGS=(serve "$GENERATOR_MODEL" --host 127.0.0.1 --port "$GEN_PORT" --gpu-memory-utilization "$GEN_GPU_UTIL")
+GEN_ARGS=(serve "$GENERATOR_MODEL" --host 127.0.0.1 --port "$GEN_PORT" --gpu-memory-utilization "$GEN_GPU_UTIL" --max-model-len "$GEN_MAX_MODEL_LEN")
 if [[ -n "$VLLM_DTYPE" ]]; then
   GEN_ARGS+=(--dtype "$VLLM_DTYPE")
 fi
@@ -170,14 +175,14 @@ if [[ -n "${GEN_REVISION:-}" ]]; then
   export GEN_REVISION
   GEN_ARGS+=(--revision "$GEN_REVISION")
 fi
-vllm "${GEN_ARGS[@]}" >/tmp/vllm_gen.log 2>&1 &
+"$VLLM_BIN" "${GEN_ARGS[@]}" >/tmp/vllm_gen.log 2>&1 &
 GEN_PID=$!
 PIDS+=("$GEN_PID")
 wait_for_vllm "$GEN_PORT" "$GEN_PID" "$GENERATOR_MODEL" /tmp/vllm_gen.log
 export OPENAI_BASE_URL="http://127.0.0.1:${GEN_PORT}/v1"
 
 if [[ "$GENERATOR_MODEL" != "$JUDGE_MODEL" ]]; then
-  JUDGE_ARGS=(serve "$JUDGE_MODEL" --host 127.0.0.1 --port "$JUDGE_PORT" --gpu-memory-utilization "$JUDGE_GPU_UTIL")
+  JUDGE_ARGS=(serve "$JUDGE_MODEL" --host 127.0.0.1 --port "$JUDGE_PORT" --gpu-memory-utilization "$JUDGE_GPU_UTIL" --max-model-len "$JUDGE_MAX_MODEL_LEN")
   if [[ -n "$VLLM_DTYPE" ]]; then
     JUDGE_ARGS+=(--dtype "$VLLM_DTYPE")
   fi
@@ -185,7 +190,7 @@ if [[ "$GENERATOR_MODEL" != "$JUDGE_MODEL" ]]; then
     export JUDGE_REVISION
     JUDGE_ARGS+=(--revision "$JUDGE_REVISION")
   fi
-  vllm "${JUDGE_ARGS[@]}" >/tmp/vllm_judge.log 2>&1 &
+  "$VLLM_BIN" "${JUDGE_ARGS[@]}" >/tmp/vllm_judge.log 2>&1 &
   JUDGE_PID=$!
   PIDS+=("$JUDGE_PID")
   wait_for_vllm "$JUDGE_PORT" "$JUDGE_PID" "$JUDGE_MODEL" /tmp/vllm_judge.log
@@ -197,9 +202,12 @@ uv run --locked --group models python -m rag.pipeline index
 if [[ -n "$SMOKE_N" ]]; then
   echo "Running in --smoke ${SMOKE_N} mode (output: ${REPO_ROOT}/results/smoke)..."
   uv run --locked --group models python -m eval.score qa --set p1 --modes all all_versioned current aware labelled --limit "$SMOKE_N" --out-dir results/smoke
+  uv run --locked --group models python -m eval.score qa --set p1_adversarial --modes all all_versioned current aware labelled --limit "$SMOKE_N" --out-dir results/smoke
+  uv run --locked --group models python -m eval.score contradictions --out-dir results/smoke
   echo "Smoke test complete. Results written to ${REPO_ROOT}/results/smoke"
 else
   uv run --locked --group models python -m eval.score qa --set p1 --modes all all_versioned current aware labelled
+  uv run --locked --group models python -m eval.score qa --set p1_adversarial --modes all all_versioned current aware labelled
   uv run --locked --group models python -m eval.score qa --set step0 --modes aware lexical
   uv run --locked --group models python -m eval.score contradictions
   uv run --locked python -m eval.score labelsheet \

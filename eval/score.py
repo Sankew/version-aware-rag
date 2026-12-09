@@ -366,7 +366,8 @@ def agreement(sheets: list[Path]) -> dict:
     return report
 
 
-def contradictions(threshold: float, nli_threshold: float, fake: bool, reindex: bool = False) -> dict:
+def contradictions(threshold: float, nli_threshold: float, fake: bool, reindex: bool = False,
+                   out_dir: Path | None = None) -> dict:
     from rag.models import NLI, Embedder, FakeEmbedder, FakeNLI
     from versioning import candidates, contradiction_score, evaluate_contradictions, key
     embedder, nli = (FakeEmbedder(), FakeNLI()) if fake else (Embedder(), NLI())
@@ -395,14 +396,15 @@ def contradictions(threshold: float, nli_threshold: float, fake: bool, reindex: 
     result = {"meta": meta, "candidate_threshold": threshold, "nli_threshold": nli_threshold,
               "candidate_pairs": len(pairs), "sweep": sweep,
               **evaluate_contradictions(labels, chunks, flagged, pairs, nli_threshold)}
-    RESULTS.mkdir(exist_ok=True)
+    out = out_dir or RESULTS
+    out.mkdir(parents=True, exist_ok=True)
     suffix = f"_t{threshold}" + ("_fake" if fake else "")
-    (RESULTS / f"contradictions{suffix}.json").write_text(json.dumps(result, indent=2) + "\n")
-    pairs_path = RESULTS / f"contradiction_pairs{suffix}.jsonl"
+    (out / f"contradictions{suffix}.json").write_text(json.dumps(result, indent=2) + "\n")
+    pairs_path = out / f"contradiction_pairs{suffix}.jsonl"
     pairs_path.write_text(
         "".join(json.dumps(e) + "\n" for e in sorted(evidence, key=lambda e: -e["contradiction"])))
     pairs_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-    unlabelled_path = RESULTS / ("flagged_unlabelled_pairs_fake.jsonl" if fake else "flagged_unlabelled_pairs.jsonl")
+    unlabelled_path = out / ("flagged_unlabelled_pairs_fake.jsonl" if fake else "flagged_unlabelled_pairs.jsonl")
     unlabelled_path.write_text(
         "".join(json.dumps(e) + "\n" for e in sorted(unlabelled, key=lambda e: -e["contradiction"])))
     unlabelled_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -425,6 +427,7 @@ def main() -> None:
     c = sub.add_parser("contradictions")
     c.add_argument("--threshold", type=float, default=0.7, help="cosine similarity for candidate chunk pairs")
     c.add_argument("--nli-threshold", type=float, default=0.5)
+    c.add_argument("--out-dir", type=Path, help="output directory (defaults to results/)")
     c.add_argument("--fake", action="store_true", help="hashing embedder and number-mismatch NLI stand-in")
     for sub_parser in (q, c):
         sub_parser.add_argument("--reindex", action="store_true",
@@ -441,7 +444,7 @@ def main() -> None:
             raise SystemExit("--fake only supports --retrieval-only: a fake model can't produce answers worth judging")
         qa(args.set, args.modes, args.split, args.k, args.retrieval_only, args.fake, args.reindex, args.limit, args.out_dir)
     elif args.command == "contradictions":
-        contradictions(args.threshold, args.nli_threshold, args.fake, args.reindex)
+        contradictions(args.threshold, args.nli_threshold, args.fake, args.reindex, args.out_dir)
     elif args.command == "labelsheet":
         labelsheet(args.runs, args.n, args.seed)
     else:

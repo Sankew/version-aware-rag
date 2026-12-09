@@ -579,3 +579,23 @@ def test_p1_adversarial_set_provenance_sidecars_and_shared_wilson(tmp_path, monk
     for stem in ("contradiction_pairs_t0.7_fake", "flagged_unlabelled_pairs_fake"):
         sidecar = json.loads((tmp_path / f"{stem}.meta.json").read_text(encoding="utf-8"))
         assert sidecar["embedder"] == "fake-hashing" and len(sidecar["corpus_fingerprint"]) == 64
+
+
+def test_contradictions_out_dir_writes_only_to_target(tmp_path, monkeypatch):
+    import sys
+    import eval.score as scoring
+
+    default_dir = tmp_path / "default_results"
+    smoke_dir = tmp_path / "nested" / "smoke"
+    monkeypatch.setattr(scoring, "RESULTS", default_dir)
+    monkeypatch.setattr(scoring.store, "connect", lambda: object())
+    monkeypatch.setattr(scoring, "ensure_index", lambda conn, embedder, reindex: None)
+    monkeypatch.setattr(scoring.store, "chunks_of_current_versions", lambda conn, as_of: [])
+    monkeypatch.setattr(sys, "argv", ["eval.score", "contradictions", "--fake", "--out-dir", str(smoke_dir)])
+
+    scoring.main()
+
+    assert not default_dir.exists()
+    assert (smoke_dir / "contradictions_t0.7_fake.json").exists()
+    assert (smoke_dir / "contradiction_pairs_t0.7_fake.jsonl").exists()
+    assert (smoke_dir / "flagged_unlabelled_pairs_fake.jsonl").exists()
