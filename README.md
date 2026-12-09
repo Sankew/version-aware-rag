@@ -6,7 +6,7 @@ Company policies change. An answer about today's vacation allowance and an answe
 
 It also produces section-by-section change logs and checks for contradictions between documents that are still in effect. The corpus belongs to a fictional company, Brackwater Robotics, which reduces the chance of answering from prior knowledge. It does not prevent a model from guessing.
 
-**Status:** the implementation, data validation and automated tests pass CI. Retrieval and contradiction detection have been evaluated with the real embedding and NLI models (see [Results](#results)). Answer generation and judging have not been run, so answer quality, version attribution and cost are still unmeasured.
+**Status:** the implementation, data validation and automated tests pass CI. Full QA, retrieval and contradiction evaluations were run on 2026-12-09 with open models on Google Colab (see [Results](#results)). All judged numbers are **judge unvalidated** until manual review of `results/labels/p1_modes_sheet.csv` is completed.
 
 ## How it works
 
@@ -125,26 +125,42 @@ QA runs write per-mode CSV files (each with a `*.meta.json` provenance sidecar) 
 
 ### Results
 
-Measured on 2026-10-13 with `BAAI/bge-small-en-v1.5` embeddings, exact pgvector search (top 5) and `cross-encoder/nli-deberta-v3-base`. No generation model was called. Raw outputs: `results/*_k5_retrieval.*` and `results/contradictions_t0.7.json`.
+Measured on 2026-12-09 on Google Colab (NVIDIA A100-SXM4-40GB, vLLM 0.35.0 in its own venv, Postgres 16 + pgvector 0.6.0, code at commit `4ca1a82`) with `BAAI/bge-small-en-v1.5` embeddings, exact pgvector search (top 5), `cross-encoder/nli-deberta-v3-base` for NLI, `Qwen/Qwen3-4B-Instruct-2507-FP8` (revision `8591804019c8b22094c3b5b4454e0edc05dffc98`) as generator, and `openai/gpt-oss-20b` (revision `6cee5e81ee83917806bbde320786a8fb61efebee`) as judge. The judge is a larger model from a different family served by vLLM; the code's `effort` setting is not sent to vLLM, so `gpt-oss` ran at its default reasoning level. Reproduce with `colab/run.sh` (see [`colab/README.md`](colab/README.md)). Raw outputs: `results/p1_summary_k5.json`, `results/p1_adversarial_summary_k5.json`, `results/step0_summary_k5.json`, `results/contradictions_t0.7.json`, and per-mode `results/*_k5.csv` with `*.meta.json`.
 
-**Version retrieval** (`eval/p1.jsonl`, 63 questions with a source). Top-1 counts questions whose highest-ranked chunk comes from the correct document *version*. Stale fraction is the share of retrieved chunks from versions that were not in effect on the question's date.
+**All judged QA numbers below are judge unvalidated:** the owner has not yet hand-labelled `results/labels/p1_modes_sheet.csv`. A known judge strictness inconsistency to check during hand labelling: on `aware`, `p1-017` was marked wrong for omitting a "$50 per page" extra (between midnight and 6:00), whereas `p1-006` was marked right without mentioning Founders' Day.
 
-| Mode | Top-1, all | Top-1, historical | Top-1, changed now | Stale fraction |
-|---|---|---|---|---|
-| `all` | 33/63 (0.40–0.64) | 13/24 | 19/33 | 0.49 |
-| `current` | 39/63 (0.50–0.73) | **2/24** | 31/33 | 0.28 |
-| `aware` | **60/63** (0.87–0.98) | **23/24** | 31/33 | **0.00** |
-| `lexical` | 51/63 (0.70–0.89) | 19/24 | 27/33 | 0.00 |
+**Version QA and retrieval** (`eval/p1.jsonl`, `n=67`; retrieval and version attribution over `n=63` questions with a source; **judge unvalidated**). Top-1 counts questions whose highest-ranked chunk comes from the correct document *version*. Stale fraction is the share of retrieved chunks from versions not in effect on the question's date.
 
-Ranges are 95% Wilson intervals.
+| Mode | Correct, all (`n=67`) | Correct, historical (`n=24`) | Correct, changed now (`n=33`) | Top-1 gold (`n=63`) | Stale fraction (`n=67`; `aware` 65) |
+|---|---|---|---|---|---|
+| `all` | 45/67 (0.672, 0.553–0.772) | 13/24 (0.542, 0.351–0.721) | 23/33 (0.697, 0.527–0.826) | 33/63 (0.524, 0.403–0.642) | 0.490 (0.442–0.537) |
+| `all_versioned` | 60/67 (0.896, 0.800–0.948) | 21/24 (0.875, 0.690–0.957) | 30/33 (0.909, 0.764–0.969) | 33/63 (0.524, 0.403–0.642) | 0.490 (0.442–0.537) |
+| `current` | 43/67 (0.642, 0.522–0.746) | **5/24** (0.208, 0.092–0.405) | 29/33 (0.879, 0.727–0.952) | 39/63 (0.619, 0.496–0.729) | 0.275 (0.191–0.367) |
+| `aware` / `labelled` | **63/67** (0.940, 0.856–0.977) | **24/24** (1.000, 0.862–1.000) | 29/33 (0.879, 0.727–0.952) | **60/63** (0.952, 0.869–0.984) | **0.000** (0.000–0.000) |
 
-Keeping only the latest version, the usual fix for stale documents, fails exactly where it should: the right version came first for 2 of the 24 historical questions. Filtering by the question's date put it first for 60 of 63 and retrieved nothing out of date.
+Ranges are 95% Wilson intervals for proportions and 95% bootstrap intervals for stale fraction. Date extraction read all 67 questions correctly (28/28 dated, 0.879–1.000; 39/39 undated, 0.910–1.000), so `labelled` matched `aware`. Version attribution on sourced questions (`n=63`) was 55/63 (0.873, 0.769–0.934) for `all_versioned` and 51/63 (0.810, 0.696–0.888) for `aware`/`labelled`; unsupported citations removed totalled 0 (`all`), 16 (`all_versioned`), 1 (`current`) and 2 (`aware`/`labelled`), with 0 error rows.
 
-Searching every version looks fine on hit rate alone (the right version was in the top five for all 63) but about half of what it retrieved was out of date. Date extraction read all 67 questions correctly, so `labelled` scored the same as `aware`.
+Paired group-bootstrap deltas on judged correctness (`n=67`, 36 groups; **judge unvalidated**):
+- `aware - all`: **+0.269** (95% CI 0.125 to 0.403); historical (`n=24`, 21 groups): **+0.458** (0.238 to 0.652); changed now (`n=33`, 29 groups): +0.182 (0.000 to 0.375).
+- `aware - current`: **+0.299** (95% CI 0.203 to 0.385); historical: **+0.792** (0.625 to 0.927); changed now: 0.000 (-0.086 to 0.088).
+- `aware - all_versioned`: +0.045 (95% CI -0.049 to 0.145); historical: +0.125 (0.000 to 0.286); changed now: -0.030 (-0.133 to 0.062).
 
-**Baseline questions** (`eval/step0.jsonl`, 85 answerable). With the date filter, dense retrieval had a source in the top five for 82/85 (top-1 71); Postgres full-text search for 84/85 (top-1 75). The gap is within noise (paired bootstrap +0.024, 95% interval 0.000 to 0.059), and the synthetic questions share wording with the documents, which favours full-text search. Date extraction misread 1 of 97: "Which office opened in 2025?" was treated as a question about 2025.
+Keeping only the latest version (`current`) fails on historical questions: 5/24 judged correct (0.208, 0.092–0.405) and 2/24 top-1 gold (0.083, 0.023–0.258). Searching every version without version labels (`all`) hit the right version in the top five for all 63 sourced questions (1.000, 0.943–1.000), but 49.0% of retrieved chunks were stale and judged correctness dropped to 45/67. Adding versioned prompts alone (`all_versioned - all`: +0.224, 95% CI 0.119 to 0.338) recovered most of that gap; date filtering (`aware`) eliminated stale chunks (0.000), raised top-1 gold from 33/63 to 60/63, and reached 24/24 on historical questions, though the overall `aware - all_versioned` correctness delta CI crosses zero.
 
-**Contradictions** (12 planted, 9 consistent pairs). At cosine similarity 0.7 the candidate filter kept 145 chunk pairs and surfaced 10 of the 12 contradictions; NLI flagged all 10. Of the flagged labelled pairs, 10 of 14 were real contradictions; the other 4 were consistent pairs. All 8 numeric contradictions were caught; 2 of 4 policy contradictions were never surfaced as candidates. NLI also flagged 96 unlabelled pairs that nobody has reviewed. At 0.6 the filter surfaces all 12 but keeps 1,062 pairs.
+**Adversarial version set** (`results/p1_adversarial_summary_k5.json`, `n=18`, 10 groups; **judge unvalidated**). Small sample with wide intervals; date extraction was 18/18 (12/12 dated, 0.757–1.000; 6/6 undated, 0.610–1.000), so `labelled` matched `aware`.
+
+| Mode | Correct, all (`n=18`) | Correct, historical (`n=12`) | Correct, changed now (`n=6`) | Top-1 gold (`n=18`) | Stale fraction (`n=18`) |
+|---|---|---|---|---|---|
+| `all` | 11/18 (0.611, 0.386–0.797) | 7/12 (0.583, 0.320–0.807) | 4/6 (0.667, 0.300–0.903) | 12/18 (0.667, 0.437–0.837) | 0.422 (0.355–0.500) |
+| `all_versioned` | 15/18 (0.833, 0.608–0.942) | 12/12 (1.000, 0.757–1.000) | 3/6 (0.500, 0.188–0.812) | 12/18 (0.667, 0.437–0.837) | 0.422 (0.355–0.500) |
+| `current` | 7/18 (0.389, 0.203–0.614) | 2/12 (0.167, 0.047–0.448) | 5/6 (0.833, 0.436–0.970) | 6/18 (0.333, 0.163–0.563) | 0.356 (0.178–0.533) |
+| `aware` / `labelled` | 16/18 (0.889, 0.672–0.969) | 12/12 (1.000, 0.757–1.000) | 4/6 (0.667, 0.300–0.903) | 16/18 (0.889, 0.672–0.969) | 0.000 (0.000–0.000) |
+
+Paired group-bootstrap deltas on judged correctness (`n=18`, 10 groups; **judge unvalidated**): `aware - all` +0.278 (0.000 to 0.538), `aware - current` +0.500 (0.250 to 0.778), `aware - all_versioned` +0.056 (0.000 to 0.188).
+
+**Baseline questions** (`eval/step0.jsonl`, `n=97`, 85 answerable, 12 unanswerable; **judge unvalidated**). With the date filter, `aware` scored 87/97 judged correct (0.897, 0.821–0.943), retrieval hit 82/85 (0.965, 0.901–0.988), top-1 71/85 (0.835, 0.742–0.899), all-sources 81/85 (0.953, 0.885–0.982) and version attribution 46/85 (0.541, 0.436–0.643). `lexical` scored 88/97 judged correct (0.907, 0.833–0.950), hit 84/85 (0.988, 0.936–0.998), top-1 75/85 (0.882, 0.797–0.935), all-sources 80/85 (0.941, 0.870–0.975) and version attribution 45/85 (0.529, 0.424–0.632). Both answered 12/12 unanswerable questions correctly (1.000, 0.757–1.000). The `lexical - aware` correctness difference is within noise (paired group-bootstrap delta +0.010, 95% CI -0.033 to 0.056, `n=97`, 60 groups), and the synthetic questions share wording with the documents, which favours full-text search. Date extraction got 96/97 undated questions right (0.990, 0.944–0.998), missing `s0-085` ("Which office opened in 2025?").
+
+**Contradictions** (`results/contradictions_t0.7.json`, 12 planted contradictions, 9 consistent pairs; NLI only, no LLM judge). At cosine similarity 0.7 the candidate filter kept 145 chunk pairs and surfaced 10/12 contradictions (candidate recall 0.833, 95% CI 0.552–0.953); NLI flagged all 10/10 surfaced contradictions (1.000, 0.722–1.000), giving end-to-end recall 10/12 (0.833, 0.552–0.953). Precision on labelled pairs was 10/14 (0.714, 0.454–0.883), with 4 false positives on consistent pairs. All 8/8 numeric contradictions were caught; 2/4 policy contradictions were not surfaced as candidates. NLI also flagged 96 unlabelled pairs that have not been reviewed. At threshold 0.6 the filter surfaces 12/12 (1.000) across 1,062 candidate pairs.
 
 ## Checks without model calls
 
@@ -175,4 +191,4 @@ TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/version_rag_tes
 - The corpus, questions and reference answers are synthetic. Shared wording can favour lexical retrieval, and shared mistakes can affect judging. Independently written questions and manual review are still needed.
 - The date parser cannot reliably distinguish an event date from the date a policy should be evaluated on. For example, a question about an office opened in 2025 may incorrectly exclude a history page published in 2026.
 - Exact vector search has no ANN index. Performance at larger document counts has not been measured.
-- NLI may miss numeric disagreements or misread scope. The planted pairs test those cases, but real-model results remain pending.
+- NLI may miss numeric disagreements or misread scope. On the planted set at cosine similarity 0.7, the candidate filter missed 2 of 4 policy contradictions and NLI flagged 4 of 9 consistent pairs; 96 unlabelled flagged pairs remain unreviewed.

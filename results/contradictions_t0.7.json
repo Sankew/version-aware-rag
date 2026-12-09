@@ -1,4 +1,13 @@
 {
+  "meta": {
+    "embedder": "BAAI/bge-small-en-v1.5",
+    "corpus_fingerprint": "3f1e6028f09fdcfaa875967af1e0def80511736c7c464ca271ffd04dfaaf9c3c",
+    "git_commit": "4ca1a82faef2190f910f0ad224ee9c0ed3cd9b44",
+    "generator_model": null,
+    "judge_model": null,
+    "backend": null,
+    "gpu_name": "NVIDIA A100-SXM4-40GB"
+  },
   "candidate_threshold": 0.7,
   "nli_threshold": 0.5,
   "candidate_pairs": 145,
@@ -30,6 +39,24 @@
   "nli_recall": 1.0,
   "end_to_end_recall": 0.8333333333333334,
   "precision_on_labelled": 0.7142857142857143,
+  "ci95": {
+    "candidate_recall": [
+      0.552,
+      0.953
+    ],
+    "nli_recall": [
+      0.722,
+      1.0
+    ],
+    "end_to_end_recall": [
+      0.552,
+      0.953
+    ],
+    "precision_on_labelled": [
+      0.454,
+      0.883
+    ]
+  },
   "false_positives_on_hard_negatives": 4,
   "flagged_unlabelled_pairs": 96,
   "by_kind": {
