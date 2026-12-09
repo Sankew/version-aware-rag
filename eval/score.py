@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from rag import store
-from rag.answer import answer, judge
+from rag.answer import answer, citations, judge
 from rag.ingest import ROOT
 from rag.pipeline import ensure_index, retrieve
 from versioning import AS_OF_TODAY, parse_as_of, wilson_ci
@@ -102,11 +102,13 @@ def retrieval(chunks: list[dict], sources: list[dict], on: date) -> dict:
 
 
 def attributed(text: str, sources: list[dict]) -> float | None:
-    """Did the answer name the version it used ("version 3", "v3")? Only meaningful for version-aware answers."""
+    """Did the answer cite a source document and name its version ("version 3", "v3")? Only meaningful for
+    version-aware answers. A matching version number on some other document doesn't count."""
     if not sources:
         return None
     named = {int(v) for v in re.findall(r"\b(?:version|v)\.?\s*(\d+)\b", text, re.I)}
-    return float(bool(named & {s["version"] for s in sources}))
+    cited = {doc for doc, _ in citations(text)}
+    return float(any(s["version"] in named and s["document_id"] in cited for s in sources))
 
 
 def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval_only: bool, fake: bool,

@@ -71,6 +71,7 @@ def test_as_of_dates():
     today = date(2026, 10, 1)
     assert parse_as_of("How many vacation days do we get?") == today
     assert parse_as_of("How many days did we get in 2024?") == date(2024, 12, 31)
+    assert parse_as_of("Before 1  March 2026, how many days?") == date(2026, 2, 28)  # doubled space
     assert parse_as_of("As of June 2025, how many office days?") == date(2025, 6, 30)
     assert parse_as_of("As of 20 February 2026, what was the carry-over?") == date(2026, 2, 20)
     assert parse_as_of("What changed on March 1, 2026?") == date(2026, 3, 1)
@@ -206,9 +207,12 @@ def test_metrics():
     assert retrieval([v2], sources, on) == {"hit": 0.0, "all_sources": 0.0, "top1_is_gold": 0.0, "stale_frac": 1.0}
     assert retrieval([v2, v3], sources, on) == {"hit": 1.0, "all_sources": 1.0, "top1_is_gold": 0.0, "stale_frac": 0.5}
     assert retrieval([], [], on) == {"hit": None, "all_sources": None, "top1_is_gold": None, "stale_frac": None}
-    assert attributed("Per version 3, effective 1 March 2026, 25 days.", sources) == 1.0
-    assert attributed("25 days (handbook v3).", sources) == 1.0
-    assert attributed("25 days.", sources) == 0.0
+    assert attributed("Per version 3, effective 1 March 2026, 25 days [employee-handbook:Vacation].", sources) == 1.0
+    assert attributed("25 days (handbook v3) [employee-handbook:Vacation].", sources) == 1.0
+    assert attributed("25 days [employee-handbook:Vacation].", sources) == 0.0
+    assert attributed("Per version 3, 25 days.", sources) == 0.0  # names the version but cites nothing
+    # the right version number on the wrong document is not attribution
+    assert attributed("Release notes version 3 say 25 [release-notes:3.0].", sources) == 0.0
 
 
 def test_paired_delta_resamples_groups_and_kappa():
@@ -400,7 +404,7 @@ def test_openai_compatible_backend_cache_and_errors(tmp_path, monkeypatch):
         def __init__(self, payload: dict) -> None:
             self._data = json.dumps(payload).encode("utf-8")
 
-        def read(self) -> bytes:
+        def read(self, n: int = -1) -> bytes:
             return self._data
 
         def __enter__(self):
@@ -483,7 +487,7 @@ def test_openai_compatible_cache_keys_on_endpoint_and_revision(tmp_path, monkeyp
         def __init__(self, body: bytes) -> None:
             self._body = body
 
-        def read(self) -> bytes:
+        def read(self, n: int = -1) -> bytes:
             return self._body
 
         def __enter__(self):
@@ -525,7 +529,7 @@ def test_incomplete_read_invalid_envelope_and_empty_verdict_handling(tmp_path, m
         def __init__(self, raw: bytes) -> None:
             self._raw = raw
 
-        def read(self) -> bytes:
+        def read(self, n: int = -1) -> bytes:
             return self._raw
 
         def __enter__(self):

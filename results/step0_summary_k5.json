@@ -14,7 +14,8 @@
         "host": "127.0.0.1:8001"
       }
     },
-    "gpu_name": "NVIDIA A100-SXM4-40GB"
+    "gpu_name": "NVIDIA A100-SXM4-40GB",
+    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (version named AND its document cited) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
   },
   "questions": 97,
   "as_of_extraction": {
@@ -72,12 +73,12 @@
           ]
         },
         "attributed": {
-          "k": 46,
+          "k": 45,
           "n": 85,
-          "mean": 0.541,
+          "mean": 0.529,
           "ci95": [
-            0.436,
-            0.643
+            0.424,
+            0.632
           ]
         },
         "stale_frac": {
@@ -207,12 +208,12 @@
           ]
         },
         "attributed": {
-          "k": 46,
+          "k": 45,
           "n": 85,
-          "mean": 0.541,
+          "mean": 0.529,
           "ci95": [
-            0.436,
-            0.643
+            0.424,
+            0.632
           ]
         },
         "stale_frac": {
@@ -321,12 +322,12 @@
           ]
         },
         "attributed": {
-          "k": 34,
+          "k": 33,
           "n": 60,
-          "mean": 0.567,
+          "mean": 0.55,
           "ci95": [
-            0.441,
-            0.684
+            0.425,
+            0.669
           ]
         },
         "stale_frac": {
@@ -380,12 +381,12 @@
           ]
         },
         "attributed": {
-          "k": 45,
+          "k": 44,
           "n": 85,
-          "mean": 0.529,
+          "mean": 0.518,
           "ci95": [
-            0.424,
-            0.632
+            0.413,
+            0.621
           ]
         },
         "stale_frac": {
@@ -458,12 +459,12 @@
           ]
         },
         "attributed": {
-          "k": 7,
+          "k": 6,
           "n": 11,
-          "mean": 0.636,
+          "mean": 0.545,
           "ci95": [
-            0.354,
-            0.848
+            0.28,
+            0.787
           ]
         },
         "stale_frac": {
@@ -515,12 +516,12 @@
           ]
         },
         "attributed": {
-          "k": 45,
+          "k": 44,
           "n": 85,
-          "mean": 0.529,
+          "mean": 0.518,
           "ci95": [
-            0.424,
-            0.632
+            0.413,
+            0.621
           ]
         },
         "stale_frac": {
@@ -629,12 +630,12 @@
           ]
         },
         "attributed": {
-          "k": 33,
+          "k": 32,
           "n": 60,
-          "mean": 0.55,
+          "mean": 0.533,
           "ci95": [
-            0.425,
-            0.669
+            0.409,
+            0.654
           ]
         },
         "stale_frac": {

@@ -82,7 +82,7 @@ def parse_as_of_with_source(question: str, today: date = AS_OF_TODAY) -> tuple[d
     capped at today. "before <date>" resolves to the day before that date's start. A day past the end
     of its month is read as the month's last day; a match that still isn't a date is skipped.
     """
-    q = question.lower()
+    q = " ".join(question.lower().split())  # "1  March 2026" or a line break must parse like "1 March 2026"
     for pattern, build in DATE_PATTERNS:
         for m in pattern.finditer(q):
             try:

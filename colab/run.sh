@@ -56,18 +56,25 @@ link_drive_dir() {
   local drive_path="$2"
   mkdir -p "$drive_path"
   if [[ -d "$local_path" && ! -L "$local_path" ]]; then
+    local kept_drive=0
     while IFS= read -r -d '' src; do
       local rel="${src#${local_path}/}"
       local dst="${drive_path}/${rel}"
       if [[ -e "$dst" || -L "$dst" ]]; then
-        if ! cmp -s "$src" "$dst" 2>/dev/null; then
-          echo "error: Drive conflict at ${dst} (differs from ${src}); keeping local ${local_path} intact" >&2
-          return 1
-        fi
+        # Drive's copy is from an earlier run: keep it; the clone's copy is set aside below
+        cmp -s "$src" "$dst" 2>/dev/null || kept_drive=1
+        continue
       fi
+      mkdir -p "$(dirname "$dst")"
+      cp -Pp "$src" "$dst"
     done < <(find "$local_path" \( -type f -o -type l \) -print0)
-    cp -a "${local_path}/." "${drive_path}/"
-    rm -rf "$local_path"
+    if (( kept_drive )); then
+      local backup="${local_path}.bak.$$"
+      mv "$local_path" "$backup"
+      echo "Kept Drive copies where they differed from this clone; the clone's versions are in ${backup}" >&2
+    else
+      rm -rf "$local_path"
+    fi
   fi
   ln -sfn "$drive_path" "$local_path"
 }
@@ -112,7 +119,9 @@ uv sync --locked --group models --group dev
 VLLM_VENV="${VLLM_VENV:-/content/vllm-venv}"
 VLLM_BIN="${VLLM_VENV}/bin/vllm"
 VLLM_SPEC="${VLLM_SPEC:-vllm==0.35.0}"
-if [[ ! -x "$VLLM_BIN" ]]; then
+VLLM_WANT="${VLLM_SPEC#vllm==}"  # equals VLLM_SPEC when the spec isn't an exact pin
+VLLM_HAVE="$("${VLLM_VENV}/bin/python" -c 'import vllm; print(vllm.__version__)' 2>/dev/null || true)"
+if [[ ! -x "$VLLM_BIN" || ( "$VLLM_WANT" != "$VLLM_SPEC" && "$VLLM_HAVE" != "$VLLM_WANT" ) ]]; then
   uv venv "$VLLM_VENV" --python 3.12 --allow-existing
   VIRTUAL_ENV="$VLLM_VENV" uv pip install "$VLLM_SPEC"
 fi
@@ -157,6 +166,10 @@ wait_for_vllm() {
 GEN_PORT="${GEN_PORT:-8000}"
 JUDGE_PORT="${JUDGE_PORT:-8001}"
 
+if [[ "$GENERATOR_MODEL" == "$JUDGE_MODEL" && "${GEN_REVISION:-}" != "${JUDGE_REVISION:-}" ]]; then
+  echo "error: generator and judge are the same model but GEN_REVISION and JUDGE_REVISION differ; one server can't serve two revisions" >&2
+  exit 1
+fi
 if [[ "$GENERATOR_MODEL" == "$JUDGE_MODEL" ]]; then
   GEN_GPU_UTIL="${GEN_GPU_UTIL:-0.85}"
   GEN_MAX_MODEL_LEN="${GEN_MAX_MODEL_LEN:-32768}"

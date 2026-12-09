@@ -13,5 +13,6 @@
       "host": "127.0.0.1:8001"
     }
   },
-  "gpu_name": "NVIDIA A100-SXM4-40GB"
+  "gpu_name": "NVIDIA A100-SXM4-40GB",
+  "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (version named AND its document cited) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
 }

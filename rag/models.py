@@ -78,6 +78,9 @@ class FakeNLI:
         return np.array([float(bool(numbers(a)) and bool(numbers(b)) and numbers(a) != numbers(b)) for a, b in pairs])
 
 
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # far above any max_tokens reply; guards against a misbehaving endpoint
+
+
 class LLMError(RuntimeError):
     """A response that can't be used: refused, cut off at max_tokens, stopped for another reason, or not the
     JSON its schema asked for. Carries the tokens it still cost."""
@@ -243,7 +246,10 @@ class LLM:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=600) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise LLMError(f"{request['model']} response exceeded {MAX_RESPONSE_BYTES} bytes")
+        raw = raw.decode("utf-8", errors="replace")
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
