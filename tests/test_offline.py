@@ -609,3 +609,26 @@ def test_contradictions_out_dir_writes_only_to_target(tmp_path, monkeypatch):
     assert (smoke_dir / "contradictions_t0.7_fake.json").exists()
     assert (smoke_dir / "contradiction_pairs_t0.7_fake.jsonl").exists()
     assert (smoke_dir / "flagged_unlabelled_pairs_fake.jsonl").exists()
+
+
+def test_empty_openai_compatible_reply_raises_and_is_not_cached(tmp_path, monkeypatch):
+    # an empty reply (e.g. a refusal or a blank follow-up rewrite) must fail and be retried, not replayed
+    import io
+    monkeypatch.setenv("GENERATOR_MODEL", "open-gen")
+    monkeypatch.setenv("JUDGE_MODEL", "open-judge")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.delenv("JUDGE_OPENAI_BASE_URL", raising=False)
+    body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "  "}}],
+                       "usage": {"prompt_tokens": 3, "completion_tokens": 0}}).encode()
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: Resp(body))
+    with pytest.raises(LLMError, match="empty response"):
+        LLM(cache_dir=tmp_path).complete("open-gen", "sys", "usr", effort="low", max_tokens=16)
+    assert not list(tmp_path.glob("*.json"))

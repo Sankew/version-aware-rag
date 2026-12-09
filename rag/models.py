@@ -272,6 +272,8 @@ class LLM:
         message = choice.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             raise LLMError(f"{request['model']} returned invalid message content", *usage)
+        if not message["content"].strip():  # unusable, and raising keeps it out of the cache so a rerun retries it
+            raise LLMError(f"{request['model']} returned an empty response", *usage)
         return {"text": message["content"], "model": data.get("model") or request["model"],
                 "input_tokens": usage[0], "output_tokens": usage[1]}
 
