@@ -213,6 +213,12 @@ def test_metrics():
     assert attributed("Per version 3, 25 days.", sources) == 0.0  # names the version but cites nothing
     # the right version number on the wrong document is not attribution
     assert attributed("Release notes version 3 say 25 [release-notes:3.0].", sources) == 0.0
+    # the version belongs to the nearest citation before it, even across a sentence break
+    assert attributed("25 days [employee-handbook:Vacation]. The FAQ [benefits-faq:Time off] is version 3.", sources) == 0.0
+    assert attributed("25 days [employee-handbook:Vacation]. This comes from the handbook, version 3.", sources) == 1.0
+    # a title counts as a mention: "Employee Handbook, version 3" attributes even when the citation was removed
+    assert attributed("25 days. This is from the Employee Handbook, version 3.", sources) == 1.0
+    assert attributed("25 days [employee-handbook:Vacation], unlike the Benefits FAQ version 3.", sources) == 0.0
 
 
 def test_paired_delta_resamples_groups_and_kappa():

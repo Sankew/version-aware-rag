@@ -15,7 +15,7 @@
       }
     },
     "gpu_name": "NVIDIA A100-SXM4-40GB",
-    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (version named AND its document cited) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
+    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (a version mention belongs to the nearest document mentioned before it, by citation or exact title) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
   },
   "questions": 67,
   "as_of_extraction": {
@@ -488,12 +488,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 54,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.857,
           "ci95": [
-            0.627,
-            0.837
+            0.75,
+            0.923
           ]
         },
         "stale_frac": {
@@ -545,12 +545,12 @@
           ]
         },
         "attributed": {
-          "k": 26,
+          "k": 31,
           "n": 33,
-          "mean": 0.788,
+          "mean": 0.939,
           "ci95": [
-            0.622,
-            0.893
+            0.804,
+            0.983
           ]
         },
         "stale_frac": {
@@ -602,12 +602,12 @@
           ]
         },
         "attributed": {
-          "k": 18,
+          "k": 20,
           "n": 24,
-          "mean": 0.75,
+          "mean": 0.833,
           "ci95": [
-            0.551,
-            0.88
+            0.641,
+            0.933
           ]
         },
         "stale_frac": {
@@ -659,12 +659,12 @@
           ]
         },
         "attributed": {
-          "k": 4,
+          "k": 5,
           "n": 8,
-          "mean": 0.5,
+          "mean": 0.625,
           "ci95": [
-            0.215,
-            0.785
+            0.306,
+            0.863
           ]
         },
         "stale_frac": {
@@ -794,12 +794,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 54,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.857,
           "ci95": [
-            0.627,
-            0.837
+            0.75,
+            0.923
           ]
         },
         "stale_frac": {
@@ -851,12 +851,12 @@
           ]
         },
         "attributed": {
-          "k": 6,
+          "k": 7,
           "n": 8,
-          "mean": 0.75,
+          "mean": 0.875,
           "ci95": [
-            0.409,
-            0.929
+            0.529,
+            0.978
           ]
         },
         "stale_frac": {
@@ -908,12 +908,12 @@
           ]
         },
         "attributed": {
-          "k": 41,
+          "k": 47,
           "n": 55,
-          "mean": 0.745,
+          "mean": 0.855,
           "ci95": [
-            0.617,
-            0.842
+            0.738,
+            0.924
           ]
         },
         "stale_frac": {
@@ -1374,12 +1374,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 50,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.794,
           "ci95": [
-            0.627,
-            0.837
+            0.678,
+            0.875
           ]
         },
         "stale_frac": {
@@ -1431,12 +1431,12 @@
           ]
         },
         "attributed": {
-          "k": 24,
+          "k": 25,
           "n": 33,
-          "mean": 0.727,
+          "mean": 0.758,
           "ci95": [
-            0.558,
-            0.849
+            0.59,
+            0.872
           ]
         },
         "stale_frac": {
@@ -1488,12 +1488,12 @@
           ]
         },
         "attributed": {
-          "k": 21,
+          "k": 23,
           "n": 24,
-          "mean": 0.875,
+          "mean": 0.958,
           "ci95": [
-            0.69,
-            0.957
+            0.798,
+            0.993
           ]
         },
         "stale_frac": {
@@ -1680,12 +1680,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 50,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.794,
           "ci95": [
-            0.627,
-            0.837
+            0.678,
+            0.875
           ]
         },
         "stale_frac": {
@@ -1794,12 +1794,12 @@
           ]
         },
         "attributed": {
-          "k": 41,
+          "k": 44,
           "n": 55,
-          "mean": 0.745,
+          "mean": 0.8,
           "ci95": [
-            0.617,
-            0.842
+            0.676,
+            0.884
           ]
         },
         "stale_frac": {
@@ -1853,12 +1853,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 50,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.794,
           "ci95": [
-            0.627,
-            0.837
+            0.678,
+            0.875
           ]
         },
         "stale_frac": {
@@ -1910,12 +1910,12 @@
           ]
         },
         "attributed": {
-          "k": 24,
+          "k": 25,
           "n": 33,
-          "mean": 0.727,
+          "mean": 0.758,
           "ci95": [
-            0.558,
-            0.849
+            0.59,
+            0.872
           ]
         },
         "stale_frac": {
@@ -1967,12 +1967,12 @@
           ]
         },
         "attributed": {
-          "k": 21,
+          "k": 23,
           "n": 24,
-          "mean": 0.875,
+          "mean": 0.958,
           "ci95": [
-            0.69,
-            0.957
+            0.798,
+            0.993
           ]
         },
         "stale_frac": {
@@ -2159,12 +2159,12 @@
           ]
         },
         "attributed": {
-          "k": 47,
+          "k": 50,
           "n": 63,
-          "mean": 0.746,
+          "mean": 0.794,
           "ci95": [
-            0.627,
-            0.837
+            0.678,
+            0.875
           ]
         },
         "stale_frac": {
@@ -2273,12 +2273,12 @@
           ]
         },
         "attributed": {
-          "k": 41,
+          "k": 44,
           "n": 55,
-          "mean": 0.745,
+          "mean": 0.8,
           "ci95": [
-            0.617,
-            0.842
+            0.676,
+            0.884
           ]
         },
         "stale_frac": {

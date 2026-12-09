@@ -14,6 +14,7 @@ filtering errors).
 """
 import argparse
 import csv
+import functools
 import hashlib
 import http.client
 import json
@@ -29,8 +30,8 @@ from pathlib import Path
 import numpy as np
 
 from rag import store
-from rag.answer import answer, citations, judge
-from rag.ingest import ROOT
+from rag.answer import answer, judge
+from rag.ingest import ROOT, manifest
 from rag.pipeline import ensure_index, retrieve
 from versioning import AS_OF_TODAY, parse_as_of, wilson_ci
 
@@ -101,14 +102,30 @@ def retrieval(chunks: list[dict], sources: list[dict], on: date) -> dict:
                   "top1_is_gold": float(bool(got) and got[0] in want)}
 
 
+@functools.cache
+def _title_pattern() -> tuple[re.Pattern, dict[str, str]]:
+    """Document titles, longest first so "Employee Handbook 2025: Summary Slides" beats "Employee Handbook"."""
+    titles = {r["title"].lower(): r["document_id"] for r in manifest()}
+    return re.compile("|".join(re.escape(t) for t in sorted(titles, key=len, reverse=True)), re.I), titles
+
+
 def attributed(text: str, sources: list[dict]) -> float | None:
-    """Did the answer cite a source document and name its version ("version 3", "v3")? Only meaningful for
-    version-aware answers. A matching version number on some other document doesn't count."""
+    """Did the answer name a source's version ("version 3", "v3") for that source's document? Only meaningful for
+    version-aware answers. A version mention belongs to the nearest document mentioned before it, by citation
+    ("[doc:Section]") or by title ("the Employee Handbook, version 3"), or to the next one if none comes before
+    ("Per version 3, ... [doc:Section]"), so the right number tied to another document doesn't count."""
     if not sources:
         return None
-    named = {int(v) for v in re.findall(r"\b(?:version|v)\.?\s*(\d+)\b", text, re.I)}
-    cited = {doc for doc, _ in citations(text)}
-    return float(any(s["version"] in named and s["document_id"] in cited for s in sources))
+    pattern, titles = _title_pattern()
+    mentions = sorted([(m.start(), m[1]) for m in re.finditer(r"\[([a-z0-9-]+):[^\]]+\]", text)]
+                      + [(m.start(), titles[m[0].lower()]) for m in pattern.finditer(text)])
+    for m in re.finditer(r"\b(?:version|v)\.?\s*(\d+)\b", text, re.I):
+        before = [doc for pos, doc in mentions if pos < m.start()]
+        after = [doc for pos, doc in mentions if pos > m.start()]
+        doc = before[-1] if before else after[0] if after else None
+        if any(s["document_id"] == doc and s["version"] == int(m[1]) for s in sources):
+            return 1.0
+    return 0.0
 
 
 def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval_only: bool, fake: bool,
@@ -179,6 +196,9 @@ def answered(llm, q: dict, chunks: list[dict], as_of: date | None, judge_as_of: 
         result = answer(llm, q["question"], chunks, as_of)
     except LLMError as e:
         return {"correct": 0.0, "answer": "", "answer_error": str(e), "generation_usd": usd(e.input_tokens, e.output_tokens)}
+    if not result["text"].strip():  # an empty answer is wrong; don't let the judge read it as an abstention
+        return {"correct": 0.0, "answer": "", "answer_error": "empty answer",
+                "generation_usd": usd(result["input_tokens"], result["output_tokens"])}
     verdict = judge(llm, q["question"], q["reference_answer"], result["text"],
                     as_of=judge_as_of if judge_as_of is not None else as_of)
     return {"correct": float(verdict["correct"]), "judge_reason": verdict["reason"],

@@ -15,7 +15,7 @@
       }
     },
     "gpu_name": "NVIDIA A100-SXM4-40GB",
-    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (version named AND its document cited) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
+    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (a version mention belongs to the nearest document mentioned before it, by citation or exact title) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
   },
   "questions": 97,
   "as_of_extraction": {
@@ -73,12 +73,12 @@
           ]
         },
         "attributed": {
-          "k": 45,
+          "k": 42,
           "n": 85,
-          "mean": 0.529,
+          "mean": 0.494,
           "ci95": [
-            0.424,
-            0.632
+            0.39,
+            0.598
           ]
         },
         "stale_frac": {
@@ -151,12 +151,12 @@
           ]
         },
         "attributed": {
-          "k": 8,
+          "k": 5,
           "n": 11,
-          "mean": 0.727,
+          "mean": 0.455,
           "ci95": [
-            0.434,
-            0.903
+            0.213,
+            0.72
           ]
         },
         "stale_frac": {
@@ -208,12 +208,12 @@
           ]
         },
         "attributed": {
-          "k": 45,
+          "k": 42,
           "n": 85,
-          "mean": 0.529,
+          "mean": 0.494,
           "ci95": [
-            0.424,
-            0.632
+            0.39,
+            0.598
           ]
         },
         "stale_frac": {
@@ -322,12 +322,12 @@
           ]
         },
         "attributed": {
-          "k": 33,
+          "k": 30,
           "n": 60,
-          "mean": 0.55,
+          "mean": 0.5,
           "ci95": [
-            0.425,
-            0.669
+            0.377,
+            0.623
           ]
         },
         "stale_frac": {

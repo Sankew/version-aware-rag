@@ -15,7 +15,7 @@
       }
     },
     "gpu_name": "NVIDIA A100-SXM4-40GB",
-    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (version named AND its document cited) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
+    "attribution_rescored": "2026-12-09: version attribution recomputed with the fixed rule (a version mention belongs to the nearest document mentioned before it, by citation or exact title) by replaying this run from its saved LLM cache; answers, verdicts and retrieval were identical"
   },
   "questions": 18,
   "as_of_extraction": {
