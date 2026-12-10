@@ -52,7 +52,7 @@ def _git_commit() -> str | None:
 
 def provenance(embedder_name: str, k: int | None = None, with_llm: bool = False) -> dict:
     """Provenance metadata recorded in every results JSON and CSV sidecar."""
-    from rag.models import GENERATOR, JUDGE, backend_info
+    from rag.models import GENERATOR, GENERATOR_EFFORT, JUDGE, JUDGE_EFFORT, backend_info
     meta: dict = {
         "embedder": embedder_name,
         "corpus_fingerprint": hashlib.sha256((ROOT / "corpus" / "manifest.jsonl").read_bytes()).hexdigest(),
@@ -65,9 +65,11 @@ def provenance(embedder_name: str, k: int | None = None, with_llm: bool = False)
         jdg = os.environ.get("JUDGE_MODEL", JUDGE)
         gen_backend, jdg_backend = backend_info(gen), backend_info(jdg)
         backend = gen_backend if gen_backend == jdg_backend else {**gen_backend, "judge": jdg_backend}
-        meta |= {"generator_model": gen, "judge_model": jdg, "backend": backend}
+        meta |= {"generator_model": gen, "judge_model": jdg, "generator_effort": GENERATOR_EFFORT,
+                 "judge_effort": JUDGE_EFFORT, "backend": backend}
     else:
-        meta |= {"generator_model": None, "judge_model": None, "backend": None}
+        meta |= {"generator_model": None, "judge_model": None, "generator_effort": None, "judge_effort": None,
+                 "backend": None}
     if gpu := os.environ.get("GPU_NAME", "").strip():
         meta["gpu_name"] = gpu
     return meta

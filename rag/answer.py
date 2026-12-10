@@ -2,7 +2,7 @@
 import json
 import re
 
-from .models import GENERATOR, JUDGE, LLM
+from .models import GENERATOR, GENERATOR_EFFORT, JUDGE, JUDGE_EFFORT, LLM
 
 ABSTAIN = "I don't know based on the company documents."
 
@@ -49,7 +49,7 @@ def answer(llm: LLM, question: str, chunks: list[dict], as_of=None) -> dict:
         return {"text": ABSTAIN, "citations": [], "unsupported_citations": [], "input_tokens": 0, "output_tokens": 0,
                 "model": None, "cached": False, "latency_s": 0.0}
     system = SYSTEM + (VERSIONED if as_of is not None else "")
-    result = llm.complete(GENERATOR, system, prompt(question, chunks, as_of), effort="low", max_tokens=8192)
+    result = llm.complete(GENERATOR, system, prompt(question, chunks, as_of), effort=GENERATOR_EFFORT, max_tokens=8192)
     cited = citations(result["text"])
     retrieved = {(c["document_id"], c["section"]) for c in chunks}
     text = re.sub(r"\[([a-z0-9-]+):([^\]]+)\]",
@@ -70,5 +70,5 @@ def judge(llm: LLM, question: str, reference: str, candidate: str, as_of=None) -
         JUDGE, JUDGE_SYSTEM,
         f"{dated}<question>\n{question}\n</question>\n\n<reference_answer>\n{reference}\n</reference_answer>\n\n"
         f"<candidate_answer>\n{candidate}\n</candidate_answer>",
-        effort="high", max_tokens=16000, schema=VERDICT)
+        effort=JUDGE_EFFORT, max_tokens=16000, schema=VERDICT)
     return {**json.loads(result["text"]), **{k: result[k] for k in ("input_tokens", "output_tokens", "cached")}}

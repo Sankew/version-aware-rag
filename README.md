@@ -105,6 +105,22 @@ uv run --locked --group models python -m eval.score qa --set step0 --modes aware
 uv run --locked --group models python -m eval.score contradictions
 ```
 
+#### Effort sweep
+
+`GENERATOR_EFFORT` (default `low`) and `JUDGE_EFFORT` (default `high`) set the Anthropic effort level: `low`, `medium`, `high`, `xhigh` or `max`. Both are recorded in each run's provenance. Effort is part of the cache key, so each level makes its own calls. Finish the hand review of `results/labels/p1_modes_sheet.csv` first: until it's done the judge is unvalidated, and so is any sweep it scores.
+
+```bash
+unset OPENAI_BASE_URL   # otherwise the generator goes to the OpenAI-compatible server too
+# Keep the judge you hand-checked: same JUDGE_MODEL, served at JUDGE_OPENAI_BASE_URL if it runs on vLLM.
+export GENERATOR_MODEL=claude-haiku-5-5 JUDGE_MODEL="your-hand-checked-judge-id"
+export GENERATOR_INPUT_USD_PER_MILLION=0.10 GENERATOR_OUTPUT_USD_PER_MILLION=0.50   # Haiku 5.5, prompts up to 100K tokens
+for e in low medium high; do
+  GENERATOR_EFFORT=$e uv run --locked --group models python -m eval.score qa --set p1 --modes all_versioned aware --out-dir results/sweep-generator-$e
+done
+```
+
+Compare judged correctness, with its Wilson intervals, and cost per correct answer across the three summary files. Re-running a level reuses its cached answers, so it doesn't measure run-to-run spread.
+
 ### Metrics and review
 
 Reports include judged answer correctness, retrieval hit rate, top-1 and all-source recall, stale-chunk fraction, date extraction accuracy, version attribution, unsupported citation counts and estimated generation cost. Retrieval is scored on **document and version together**.
