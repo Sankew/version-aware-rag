@@ -671,3 +671,47 @@ def test_blank_cache_entry_is_called_again(tmp_path):
     entry.write_text(json.dumps({**json.loads(entry.read_text()), "text": ""}))  # as cached before blanks were rejected
     again = answer(llm, "How many vacation days?", chunks)
     assert len(client.calls) == 2 and not again["cached"]
+
+
+def test_questions_run_in_parallel_keep_their_order_and_stop_on_a_fatal_error():
+    import threading
+    import time
+    from eval.score import in_parallel
+    both_running = threading.Barrier(2, timeout=5)  # passes only if two items really run at once
+
+    def slow_first(n):
+        both_running.wait()
+        time.sleep(0.05 if n == 0 else 0)
+        return n
+    assert in_parallel(slow_first, [0, 1], workers=2) == [0, 1]
+
+    started = []
+
+    def bad_key(n):
+        started.append(n)
+        raise PermissionError("bad key")
+    with pytest.raises(PermissionError):
+        in_parallel(bad_key, list(range(50)), workers=1)
+    assert started == [0]  # nothing else was sent
+
+
+def test_threads_share_one_model_client(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    import anthropic
+    made = []
+
+    def make_client(**kwargs):
+        time.sleep(0.02)  # long enough for a second thread to arrive before the first finishes
+        made.append(FakeClient("ok"))
+        return made[-1]
+    monkeypatch.setattr(anthropic, "Anthropic", make_client)
+    monkeypatch.setenv("GENERATOR_MODEL", "test-generator")
+    monkeypatch.setenv("JUDGE_MODEL", "test-judge")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("JUDGE_OPENAI_BASE_URL", raising=False)
+    llm = LLM(cache_dir=tmp_path)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda n: llm.complete("test-generator", "s", f"prompt {n}", "low", 10), range(4)))
+    assert len(made) == 1 and len(made[0].calls) == 4

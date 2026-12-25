@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -187,6 +188,7 @@ class LLM:
             if not all(os.environ.get(name, "").strip() for name in ("GENERATOR_MODEL", "JUDGE_MODEL")):
                 raise ValueError("Set GENERATOR_MODEL and JUDGE_MODEL before making real model calls")
         self.client, self.gemini, self.cache_dir = client, gemini, cache_dir  # created on first use
+        self.creating = threading.Lock()  # calls can come from several threads; they must share one client
 
     def complete(self, model: str, system: str, prompt: str, effort: str, max_tokens: int,
                  schema: dict | None = None) -> dict:
@@ -289,9 +291,10 @@ class LLM:
                 "input_tokens": usage[0], "output_tokens": usage[1]}
 
     def _anthropic(self, request: dict) -> dict:
-        if self.client is None:
-            import anthropic
-            self.client = anthropic.Anthropic(timeout=600.0, max_retries=2)  # judge calls can run for minutes
+        with self.creating:
+            if self.client is None:
+                import anthropic
+                self.client = anthropic.Anthropic(timeout=600.0, max_retries=2)  # judge calls can run for minutes
         response = self.client.messages.create(**request)
         usage = response.usage.input_tokens, response.usage.output_tokens
         if response.stop_reason != "end_turn":
@@ -302,11 +305,12 @@ class LLM:
 
     def _gemini(self, request: dict) -> dict:
         from google.genai import types
-        if self.gemini is None:
-            from google import genai
-            retry = types.HttpRetryOptions(attempts=6, initial_delay=2.0, max_delay=60.0,
-                                           http_status_codes=[408, 429, 500, 502, 503, 504])
-            self.gemini = genai.Client(http_options=types.HttpOptions(timeout=600_000, retry_options=retry))
+        with self.creating:
+            if self.gemini is None:
+                from google import genai
+                retry = types.HttpRetryOptions(attempts=6, initial_delay=2.0, max_delay=60.0,
+                                               http_status_codes=[408, 429, 500, 502, 503, 504])
+                self.gemini = genai.Client(http_options=types.HttpOptions(timeout=600_000, retry_options=retry))
         config = types.GenerateContentConfig(
             system_instruction=request["system"], max_output_tokens=request["max_tokens"],
             thinking_config=types.ThinkingConfig(thinking_level=request["effort"].upper()),

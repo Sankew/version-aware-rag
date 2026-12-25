@@ -22,7 +22,9 @@ import os
 import random
 import re
 import subprocess
+import threading
 import urllib.error
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import date
 from itertools import combinations
 from pathlib import Path
@@ -40,6 +42,7 @@ PRICE_OUT = float(os.environ.get("GENERATOR_OUTPUT_USD_PER_MILLION", "0.50"))
 RESULTS = ROOT / "results"
 MODES = ("all", "all_versioned", "current", "aware", "lexical", "labelled")
 VERSIONED = ("all_versioned", "aware", "lexical", "labelled")  # modes whose excerpts carry version and dates
+WORKERS = 4  # questions answered and judged at once; low, because a rate-limited call becomes an error row
 BINARY = ("correct", "hit", "all_sources", "top1_is_gold", "attributed")
 
 
@@ -130,8 +133,33 @@ def attributed(text: str, sources: list[dict]) -> float | None:
     return 0.0
 
 
+def in_parallel(work, items: list, workers: int) -> list:
+    """work(item) for every item, `workers` at a time, results in item order. The first exception stops the
+    items that haven't started; the ones in flight finish, so a reply already paid for reaches the cache."""
+    failed = threading.Event()
+
+    def run(item):
+        if failed.is_set():  # a free worker can take the next item before the main thread cancels it
+            return None
+        try:
+            return work(item)
+        except BaseException:
+            failed.set()
+            raise
+    pool = ThreadPoolExecutor(workers)
+    try:
+        futures = [pool.submit(run, item) for item in items]
+        for future in wait(futures, return_when=FIRST_EXCEPTION).done:
+            if error := future.exception():
+                raise error
+        return [future.result() for future in futures]
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval_only: bool, fake: bool,
-       reindex: bool = False, limit: int | None = None, out_dir: Path | None = None) -> dict:
+       reindex: bool = False, limit: int | None = None, out_dir: Path | None = None,
+       workers: int = WORKERS) -> dict:
     import anthropic
     from google.genai import errors as gemini_errors
 
@@ -148,8 +176,19 @@ def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval
     meta = provenance(embedder.name, k=k, with_llm=not retrieval_only)
     suffix = f"_k{k}" + (f"_{split}" if split else "") + ("_retrieval" if retrieval_only else "") + ("_fake" if fake else "")
     runs = {}
-    for mode in modes:
-        rows = []
+
+    def model_calls(job: tuple[dict, list[dict], date | None, date]) -> dict:
+        q, chunks, as_of, gold = job
+        try:
+            return answered(llm, q, chunks, as_of, judge_as_of=gold)
+        except (LLMError, anthropic.APIError, gemini_errors.APIError,
+                urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as e:
+            if not (isinstance(e, LLMError) or transient(e)):
+                raise  # a bad key or model would fail every call the same way
+            return {"error": f"{type(e).__name__}: {e}"}  # left out of the metrics, retried next run
+
+    for mode in modes:  # one mode at a time, so a mode that repeats another's requests finds them in the cache
+        rows, jobs = [], []
         retrieve_mode = "aware" if mode == "labelled" else "all" if mode == "all_versioned" else mode
         for q in qs:
             gold, parsed = gold_date(q), parse_as_of(q["question"])
@@ -159,17 +198,13 @@ def qa(question_set: str, modes: list[str], split: str | None, k: int, retrieval
                    "as_of_gold": gold.isoformat(), "as_of_parsed": parsed.isoformat(), "as_of_used": used.isoformat(),
                    "question": q["question"], "reference_answer": q["reference_answer"]}
             chunks = retrieve(conn, embedder, q["question"], retrieve_mode, used, k)
-            if not retrieval_only:
-                try:
-                    row |= answered(llm, q, chunks, used if mode in VERSIONED else None, judge_as_of=gold)
-                except (LLMError, anthropic.APIError, gemini_errors.APIError,
-                        urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as e:
-                    if not (isinstance(e, LLMError) or transient(e)):
-                        raise  # a bad key or model would fail every call the same way
-                    row["error"] = f"{type(e).__name__}: {e}"  # left out of the metrics, retried next run
             row |= retrieval(chunks, q["sources"], gold)
             row["retrieved"] = ";".join(f"{c['document_id']}@v{c['version']}" for c in chunks)
             rows.append(row)
+            jobs.append((q, chunks, used if mode in VERSIONED else None, gold))
+        if not retrieval_only:
+            for row, result in zip(rows, in_parallel(model_calls, jobs, workers), strict=True):
+                row |= result
         csv_path = out / f"{question_set}_{mode}{suffix}.csv"
         write_csv(csv_path, rows)
         csv_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -445,6 +480,7 @@ def main() -> None:
     q.add_argument("--split", choices=["train", "test"])
     q.add_argument("--k", type=int, default=5)
     q.add_argument("--limit", type=int, help="evaluate only the first N questions (for smoke tests)")
+    q.add_argument("--workers", type=int, default=WORKERS, help="questions answered and judged at the same time")
     q.add_argument("--out-dir", type=Path, help="output directory (defaults to results/)")
     q.add_argument("--retrieval-only", action="store_true", help="skip generation and judging (no API key needed)")
     q.add_argument("--fake", action="store_true", help="hashing embedder instead of bge-small (no model download)")
@@ -466,7 +502,8 @@ def main() -> None:
     if args.command == "qa":
         if args.fake and not args.retrieval_only:
             raise SystemExit("--fake only supports --retrieval-only: a fake model can't produce answers worth judging")
-        qa(args.set, args.modes, args.split, args.k, args.retrieval_only, args.fake, args.reindex, args.limit, args.out_dir)
+        qa(args.set, args.modes, args.split, args.k, args.retrieval_only, args.fake, args.reindex, args.limit, args.out_dir,
+           args.workers)
     elif args.command == "contradictions":
         contradictions(args.threshold, args.nli_threshold, args.fake, args.reindex, args.out_dir)
     elif args.command == "labelsheet":
