@@ -11,15 +11,21 @@ MODES = ("all", "current", "aware", "lexical")  # lexical = full-text baseline o
 
 
 def index(conn, embedder) -> int:
-    """Rebuild the tables from the manifest, ingesting files in upload order."""
-    store.reset(conn)
-    total = 0
-    for row, chunks in load_corpus(embedder.count):
-        version_id = store.add_version(conn, row)
-        store.add_chunks(conn, version_id, chunks, embedder.embed([c.content for c in chunks]))
-        total += len(chunks)
-    store.set_meta(conn, embedder.name, fingerprint())
-    return total
+    """Rebuild the tables from the manifest, ingesting files in upload order.
+
+    The slow part (parsing and embedding) runs before the database is touched, and the swap is one
+    transaction: readers get the old index while the new one is embedded, wait for the short swap, and never see
+    a partial index. A failed rebuild leaves the old index as it was.
+    """
+    corpus = fingerprint()
+    # One embed call per document: batching across documents would change the vectors slightly.
+    documents = [(row, chunks, embedder.embed([c.content for c in chunks])) for row, chunks in load_corpus(embedder.count)]
+    with conn.transaction():
+        store.reset(conn)
+        for row, chunks, vectors in documents:
+            store.add_chunks(conn, store.add_version(conn, row), chunks, vectors)
+        store.set_meta(conn, embedder.name, corpus)
+    return sum(len(chunks) for _, chunks, _ in documents)
 
 
 def ensure_index(conn, embedder, reindex: bool = False) -> bool:
