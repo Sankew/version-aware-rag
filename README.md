@@ -1,6 +1,6 @@
 # Version-aware RAG
 
-[![Checks](https://github.com/Sankew/version-aware-rag/actions/workflows/checks.yml/badge.svg?branch=p1-version-aware)](https://github.com/Sankew/version-aware-rag/actions?query=branch%3Ap1-version-aware)
+[![Checks](https://github.com/Sankew/version-aware-rag/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Sankew/version-aware-rag/actions?query=branch%3Amain)
 
 Company policies change. An answer about today's vacation allowance and an answer about the allowance in 2024 may need different versions of the same handbook. This project keeps document versions, retrieves the passages in effect on the date a question asks about, and returns their version and effective dates with the answer.
 
