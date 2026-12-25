@@ -33,6 +33,27 @@ def test_index_records_its_embedder_and_is_not_replaced_by_another_one(conn):
         ensure_index(conn, Other())
 
 
+def test_a_rebuild_keeps_the_old_index_until_it_commits(conn, monkeypatch):
+    def contents():
+        return conn.execute("SELECT id, doc_version_id, content FROM chunks ORDER BY id").fetchall()
+    before, meta = contents(), store.meta(conn)
+
+    class Broken(FakeEmbedder):
+        def embed(self, texts, query=False):
+            assert contents() == before  # still served while the new index is being embedded
+            raise RuntimeError("model failed")
+    with pytest.raises(RuntimeError, match="model failed"):
+        index(conn, Broken())
+    assert (contents(), store.meta(conn)) == (before, meta)
+
+    def failing_set_meta(*args):
+        raise RuntimeError("database failed")
+    monkeypatch.setattr(store, "set_meta", failing_set_meta)  # the last step of the swap
+    with pytest.raises(RuntimeError, match="database failed"):
+        index(conn, FakeEmbedder())
+    assert (contents(), store.meta(conn)) == (before, meta)
+
+
 def test_meta_is_one_statement_and_none_without_an_index(conn, monkeypatch):
     statements = []
     execute = conn.execute
