@@ -54,6 +54,20 @@ def test_a_rebuild_keeps_the_old_index_until_it_commits(conn, monkeypatch):
     assert (contents(), store.meta(conn)) == (before, meta)
 
 
+def test_meta_is_one_statement_and_none_without_an_index(conn, monkeypatch):
+    statements = []
+    execute = conn.execute
+    monkeypatch.setattr(conn, "execute", lambda *args: statements.append(args) or execute(*args))
+    assert store.meta(conn)["embedder"] == "fake-hashing"
+    assert len(statements) == 1
+    with store.connect(os.environ["TEST_DATABASE_URL"]) as other:
+        other.execute("SET search_path TO pg_catalog")  # the table isn't visible: same error as never indexed
+        assert store.meta(other) is None
+        other.execute("CREATE TEMP TABLE index_meta (embedder text, corpus text)")
+        assert store.meta(other) is None  # a rebuild has started but not finished
+        assert other.execute("SELECT 1").fetchone() == (1,)  # the connection is still usable
+
+
 def test_versions_must_arrive_in_order(conn):
     row = {**next(m for m in manifest() if m["document_id"] == "employee-handbook" and m["version"] == 2),
            "uploaded_at": "2026-09-01"}

@@ -1,6 +1,6 @@
 # Version-aware RAG
 
-[![Checks](https://github.com/Sankew/version-aware-rag/actions/workflows/checks.yml/badge.svg?branch=p1-version-aware)](https://github.com/Sankew/version-aware-rag/actions?query=branch%3Ap1-version-aware)
+[![Checks](https://github.com/Sankew/version-aware-rag/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Sankew/version-aware-rag/actions?query=branch%3Amain)
 
 Company policies change. An answer about today's vacation allowance and an answer about the allowance in 2024 may need different versions of the same handbook. This project keeps document versions, retrieves the passages in effect on the date a question asks about, and returns their version and effective dates with the answer.
 
@@ -203,6 +203,7 @@ TEST_DATABASE_URL="postgresql://postgres:postgres@localhost:5432/version_rag_tes
 
 - Evaluation rebuilds the index when the corpus or chunking fingerprint changes. Switching embedders requires a separate database or `--reindex`; the explicit `index` command always rebuilds.
 - Complete model responses are cached in `.cache/llm/` by the full request. Matching requests reuse responses; new or failed requests can still incur charges. Reported cost estimates retain the original token counts and exclude judging, so they are not the bill for a rerun.
+- `qa` answers and judges four questions at a time. Use `--workers 1` for one at a time, for example on an API account with a low rate limit. The published results were run one at a time.
 - Refused or truncated answers are scored as wrong. Failed judge calls and transient API errors become error rows, excluded from metrics and retried on the next run. Invalid credentials or model IDs stop the run.
 - The corpus, questions and reference answers are synthetic. Shared wording can favour lexical retrieval, and shared mistakes can affect judging. Independently written questions and manual review are still needed.
 - The date parser cannot reliably distinguish an event date from the date a policy should be evaluated on. For example, a question about an office opened in 2025 may incorrectly exclude a history page published in 2026.

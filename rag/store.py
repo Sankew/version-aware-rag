@@ -70,10 +70,15 @@ def set_meta(conn: psycopg.Connection, embedder: str, corpus: str) -> None:
 
 
 def meta(conn: psycopg.Connection) -> dict | None:
-    """What the index was built with, or None if there is no index."""
-    if conn.execute("SELECT to_regclass('index_meta')").fetchone()[0] is None:
+    """What the index was built with, or None if there is no index.
+
+    One round trip, because the API calls this on every request. The connection must be in autocommit
+    (as connect() and the API's pool are): inside a transaction, a missing table would abort it.
+    """
+    try:
+        rows = _rows(conn.execute("SELECT embedder, corpus FROM index_meta"))
+    except psycopg.errors.UndefinedTable:
         return None
-    rows = _rows(conn.execute("SELECT embedder, corpus FROM index_meta"))
     return rows[0] if rows else None
 
 
